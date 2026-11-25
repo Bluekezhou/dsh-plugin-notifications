@@ -110,8 +110,8 @@ window.__ModuleLoader__.load({
     }
     const css = `
       .dsh-n-bell,.dsh-n button{cursor:pointer;font:inherit;color:inherit;border:0;border-radius:8px;background:transparent;padding:7px 10px;min-height:32px}
-      .dsh-n-bell{display:inline-flex;align-items:center;justify-content:center;position:relative;color:var(--dsw-alias-label-primary)}
-      .dsh-n-bell:hover,.dsh-n button:hover{background:var(--dsw-alias-bg-layer-2)} .dsh-n button:disabled{opacity:.55;cursor:default}
+      .dsh-n-bell{display:inline-grid;place-items:center;position:relative;width:28px;height:28px;min-height:28px;padding:0;border-radius:6px;color:var(--dsw-alias-label-secondary)}
+      .dsh-n-bell:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)} .dsh-n button:hover{background:var(--dsw-alias-bg-layer-2)} .dsh-n button:disabled{opacity:.55;cursor:default}
       .dsh-n-badge{position:absolute;inset:-3px -4px auto auto;border-radius:10px;padding:0 4px;line-height:15px;font-size:10px;font-weight:700;background:var(--dsw-alias-brand-primary);color:var(--dsw-alias-bg-base)}
       .dsh-n{box-sizing:border-box;font:inherit;font-size:14px;line-height:1.45;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-overlay);border:1px solid var(--dsw-alias-border-l2);border-radius:12px;overflow-wrap:anywhere;pointer-events:auto}
       .dsh-n-banner{position:absolute;inset-block-start:var(--dsh-frame-overlay-top,16px);inset-inline-end:12px;width:min(360px,calc(100% - 24px));padding:12px}
@@ -128,7 +128,7 @@ window.__ModuleLoader__.load({
     function Bell({ t, useInbox, api }) {
       const count = useInbox(s => s.count); const label = `${t('center')} · ${count == null ? t('unknown') : `${t('unread')} ${count}`}`;
       return h('button', { id:'dsh-notices-trigger', type:'button', className:'dsh-n-bell', onClick:api.open, title:label, 'aria-label':label, 'aria-haspopup':'dialog' },
-        h('svg',{width:20,height:20,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',strokeWidth:1.8,'aria-hidden':true},h('path',{d:'M5 17c2-2 2-4 2-7a5 5 0 0 1 10 0c0 3 0 5 2 7H5ZM10 20a2.5 2.5 0 0 0 4 0',strokeLinejoin:'round',strokeLinecap:'round'})), count>0 && h('span',{className:'dsh-n-badge','aria-hidden':true},count>99?'99+':count));
+        h('svg',{width:18,height:18,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',strokeWidth:1.7,'aria-hidden':true},h('path',{d:'M5 17c2-2 2-4 2-7a5 5 0 0 1 10 0c0 3 0 5 2 7H5ZM10 20a2.5 2.5 0 0 0 4 0',strokeLinejoin:'round',strokeLinecap:'round'})), count>0 && h('span',{className:'dsh-n-badge','aria-hidden':true},count>99?'99+':count));
     }
     function Panel({ t, api, s }) {
       const ref = useRef(null);
