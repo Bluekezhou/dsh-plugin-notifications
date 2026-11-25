@@ -128,7 +128,7 @@ window.__ModuleLoader__.load({
     function Bell({ t, useInbox, api }) {
       const count = useInbox(s => s.count); const label = `${t('center')} · ${count == null ? t('unknown') : `${t('unread')} ${count}`}`;
       return h('button', { id:'dsh-notices-trigger', type:'button', className:'dsh-n-bell', onClick:api.open, title:label, 'aria-label':label, 'aria-haspopup':'dialog' },
-        h('svg',{width:18,height:18,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',strokeWidth:1.7,'aria-hidden':true},h('path',{d:'M5 17c2-2 2-4 2-7a5 5 0 0 1 10 0c0 3 0 5 2 7H5ZM10 20a2.5 2.5 0 0 0 4 0',strokeLinejoin:'round',strokeLinecap:'round'})), count>0 && h('span',{className:'dsh-n-badge','aria-hidden':true},count>99?'99+':count));
+        h('svg',{width:20,height:20,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',strokeWidth:1.53,'aria-hidden':true},h('path',{d:'M5 17c2-2 2-4 2-7a5 5 0 0 1 10 0c0 3 0 5 2 7H5ZM10 20a2.5 2.5 0 0 0 4 0',strokeLinejoin:'round',strokeLinecap:'round'})), count>0 && h('span',{className:'dsh-n-badge','aria-hidden':true},count>99?'99+':count));
     }
     function Panel({ t, api, s }) {
       const ref = useRef(null);
