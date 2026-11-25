@@ -1,0 +1,148 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { createConnection } from 'node:net';
+import { mkdtemp, realpath, rm, lstat, writeFile, readFile, mkdir, symlink, copyFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+import { execFileSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
+import { startHost } from '../host.mjs';
+import { makeRequest, MAX_FRAME, socketPath } from '../wire.mjs';
+
+async function temp(t) {
+  const root=await realpath(tmpdir()), prefix=join(root,'dsh-inbox-');
+  const dir=await mkdtemp(prefix);
+  t.after(async()=>{
+    assert.equal(dirname(dir),root); assert.ok(dir.startsWith(prefix));
+    await rm(dir,{recursive:true,force:true});
+  });
+  return dir;
+}
+async function listen(t,dir) {
+  const host=await startHost(dir); t.after(()=>host.close()); return host;
+}
+async function frame(dir,bytes) {
+  const socket=createConnection(socketPath(dir));
+  const chunks=[];
+  socket.write(bytes);
+  for await(const chunk of socket) chunks.push(chunk);
+  return JSON.parse(Buffer.concat(chunks));
+}
+const send=(dir,fields)=>frame(dir,JSON.stringify(makeRequest(fields))+'\n');
+const dbPath=dir=>join(dir,'notifications','inbox.sqlite');
+
+test('commit is visible on a separate SQLite connection before UI or CLI confirmation; dedupe survives restart',async t=>{
+  const dir=await temp(t), host=await listen(t,dir);
+  const db=new DatabaseSync(dbPath(dir)); t.after(()=>db.close());
+  for(const [path,mode] of [[dirname(socketPath(dir)),0o700],[socketPath(dir),0o600],[dbPath(dir),0o600]]) {
+    assert.equal((await lstat(path)).mode & 0o777,mode);
+  }
+  const {revision}=await host.list();
+  const watcher=host.list({since:revision}).then(snapshot=>{
+    assert.equal(db.prepare('SELECT count(*) AS n FROM notices').get().n,1);
+    return snapshot;
+  });
+  const msg={title:'夜间发布',body:'line 1\nline 2',dedupeKey:'release:1'};
+  const [receipt,snapshot]=await Promise.all([send(dir,msg),watcher]);
+  assert.deepEqual(receipt,{status:'created',id:1});
+  assert.deepEqual(snapshot.latestUnread,snapshot.items[0]); assert.equal(snapshot.unreadCount,1);
+  assert.equal(snapshot.latestUnread.title,msg.title); assert.equal(snapshot.latestUnread.url,null);
+  assert.equal(snapshot.latestUnread.body,msg.body); assert.equal(snapshot.latestUnread.readAt,null);
+  assert.ok(!Object.hasOwn(snapshot.latestUnread,'dedupeKey'));
+  assert.deepEqual(await send(dir,msg),{status:'already_exists',id:1});
+  assert.equal((await host.list()).revision,snapshot.revision);
+  await host.close(); await assert.rejects(lstat(socketPath(dir)),{code:'ENOENT'});
+  const restarted=await listen(t,dir);
+  assert.deepEqual(await send(dir,msg),{status:'already_exists',id:1});
+  const restored=await restarted.list({since:snapshot.revision});
+  assert.equal(restored.latestUnread.id,1);
+  assert.match(snapshot.inboxId,/^[0-9a-f-]{36}$/); assert.equal(restored.inboxId,snapshot.inboxId);
+});
+
+test('newest first, stable older cursor; single and bulk read synchronize other clients',async t=>{
+  const dir=await temp(t), host=await listen(t,dir);
+  for(let i=1;i<=52;i++) await send(dir,{title:String(i)});
+  const first=await host.list(), older=await host.list({before:first.nextBefore});
+  assert.equal(first.unreadCount,52); assert.equal(first.items.length,50);
+  assert.equal(first.items[0].id,52); assert.deepEqual(older.items.map(x=>x.id),[2,1]); assert.equal(older.nextBefore,null);
+  const a=host.list({since:first.revision}), b=host.list({since:first.revision});
+  assert.deepEqual(host.markRead(52),{changed:1}); const after=await a; assert.deepEqual(after,await b);
+  assert.equal(after.latestUnread.id,51); assert.equal(after.unreadCount,51); assert.ok(after.items[0].readAt);
+  assert.deepEqual(host.markRead(52),{changed:0}); assert.equal((await host.list()).revision,after.revision);
+  const changed=host.list({since:after.revision}); assert.deepEqual(host.markAllRead(),{changed:51});
+  assert.equal((await changed).latestUnread,null); assert.equal((await host.list()).unreadCount,0);
+  assert.deepEqual(host.markAllRead(),{changed:0}); assert.throws(()=>host.markRead('1'));
+  for(const query of [{before:0},{before:'2'},{id:1},{since:42},{before:1,since:'x'},null]) await assert.rejects(host.list(query));
+  await host.close(); const again=await listen(t,dir); assert.equal((await again.list()).unreadCount,0);
+});
+
+test('socket rejects other operations, invalid UTF-8 and oversized records; failed insert has no notification',async t=>{
+  const dir=await temp(t), host=await listen(t,dir), before=await host.list();
+  for(const bytes of ['{}\n','{"v":1,"op":"markAllRead"}\n','{"v":1,"op":"send","title":"x","profile":"other"}\n',
+      '{"v":1,"op":"send","title":"x","url":"javascript:evil"}\n',Buffer.concat([Buffer.from('{"v":1,"op":"send","title":"'),Buffer.from([255]),Buffer.from('"}\n')]),Buffer.alloc(MAX_FRAME+1,32)]) {
+    assert.deepEqual(await frame(dir,bytes),{status:'error',code:'invalid_input'});
+  }
+  const db=new DatabaseSync(dbPath(dir)); t.after(()=>db.close());
+  db.exec("CREATE TRIGGER stop_write BEFORE INSERT ON notices BEGIN SELECT raise(ABORT,'fail'); END;");
+  assert.deepEqual(await send(dir,{title:'not saved'}),{status:'error',code:'unavailable'});
+  assert.deepEqual(await host.list(),before);
+});
+
+test('dispose aborts pending reads and partial frames, permits rebind; active and non-socket entries retained',async t=>{
+  const dir=await temp(t), host=await listen(t,dir), path=socketPath(dir);
+  await assert.rejects(startHost(dir),/already active/);
+  const socket=createConnection(path); await once(socket,'connect'); socket.write('{');
+  socket.on('error',err=>assert.equal(err.code,'ECONNRESET'));
+  const closed=new Promise(resolve=>socket.once('close',resolve));
+  const {revision}=await host.list(), ctrl=new AbortController();
+  const canceled=host.list({since:revision},ctrl.signal); ctrl.abort(); await assert.rejects(canceled,{name:'AbortError'});
+  const pending=assert.rejects(host.list({since:revision}),/closed/);
+  await Promise.all([host.close(),closed,pending]);
+  await host.close(); const again=await listen(t,dir); await again.close();
+  await writeFile(path,'retain me'); await assert.rejects(startHost(dir),/Unsafe socket entry/);
+  assert.equal(await readFile(path,'utf8'),'retain me');
+});
+
+test('reclaims crashed socket and isolates profiles',async t=>{
+  const a=await temp(t), b=await temp(t);
+  await mkdir(dirname(socketPath(a)),{mode:0o700});
+  execFileSync(process.execPath,['-e',"require('node:net').createServer().listen(process.argv[1],()=>process.exit(0))",socketPath(a)]);
+  assert.ok((await lstat(socketPath(a))).isSocket());
+  const first=await listen(t,a), second=await listen(t,b);
+  assert.notEqual((await first.list()).inboxId,(await second.list()).inboxId);
+  await send(a,{title:'a',dedupeKey:'key'}); assert.equal((await second.list()).items.length,0);
+  await send(b,{title:'b',dedupeKey:'key'}); assert.equal((await first.list()).latestUnread.title,'a');
+});
+
+test('actual Typert Remote markers, fail-closed principal checks on all methods, owner round trip and effect cleanup',async t=>{
+  // Load the workspace plugin against the installed peer without installing anything in a profile.
+  const here=createRequire(import.meta.url), pkg='@deepseek-ai/dsh-typert-protocol';
+  let manifest;
+  try { manifest=here.resolve(pkg+'/package.json',{paths:[process.env.DSH_INSTALL_DIR ?? '.', '.']}); }
+  catch { return t.skip('DSH Typert peer not installed'); }
+  const dir=await temp(t), pkgDir=join(dir,'bundle');
+  await mkdir(join(pkgDir,'node_modules','@deepseek-ai'),{recursive:true});
+  await symlink(dirname(manifest),join(pkgDir,'node_modules',pkg),'dir');
+  for(const name of ['index.js','host.mjs','wire.mjs','package.json']) await copyFile(new URL('../'+name,import.meta.url),join(pkgDir,name));
+  const {apply}=await import(pathToFileURL(join(pkgDir,'index.js')));
+  const {remoteMethods}=createRequire(join(pkgDir,'index.js'))(pkg);
+  let service,disposer;
+  const ctx={profileContext:{dir},reflect:{provide(name,value){assert.equal(name,'notifications');service=value;}},effect(fn){disposer=fn();}};
+  const old=process.env.DSH_PROFILE_DIR; delete process.env.DSH_PROFILE_DIR;
+  try {await apply(ctx);} finally {if(old!==undefined) process.env.DSH_PROFILE_DIR=old;}
+  t.after(()=>disposer());
+  assert.deepEqual(remoteMethods(service).map(x=>x.method),['list','markRead','markAllRead']);
+  await send(dir,{title:'secured'});
+  for(const peer of [undefined,{principal:{kind:'guest'}}]) {
+    ctx.invocation=peer && {peer};
+    for(const [method,args] of [['list',[{}]],['markRead',[1]],['markAllRead',[]]])
+      await assert.rejects(service[method](...args),{code:'remote-access/denied'});
+  }
+  ctx.invocation={peer:{principal:{kind:'owner'}}};
+  assert.equal((await service.list({})).unreadCount,1);
+  assert.deepEqual(await service.markRead(1),{changed:1}); assert.deepEqual(await service.markAllRead(),{changed:0});
+  await disposer(); await assert.rejects(lstat(socketPath(dir)),{code:'ENOENT'});
+});

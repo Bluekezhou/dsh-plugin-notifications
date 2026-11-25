@@ -1,0 +1,5 @@
+- insert:
+    - id: notifications-inbox
+      name: dsh-plugin-notifications
+    - id: notifications-skill
+      name: dsh-plugin-notifications/skill

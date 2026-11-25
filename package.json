@@ -1,0 +1,14 @@
+{
+  "name": "dsh-plugin-notifications",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "DSH profile notification inbox with durable CLI delivery",
+  "engines": {"node": ">=22.13.0", "dsh": "0.2.2-rc.5"},
+  "peerDependencies": {"@deepseek-ai/dsh-typert-protocol": "0.2.2-rc.5"},
+  "bin": {"dsh-notify": "./bin/dsh-notify.js"},
+  "scripts": {"test": "node --test test/*.test.js"},
+  "exports": {".": "./index.js", "./skill": "./skill.js", "./client": "./client.js", "./icon": "./icon.svg", "./skill/icon": "./icon.svg", "./locale/*.json": "./locale/*.json", "./skill/locale/*.json": "./locale/*.json"},
+  "files": ["index.js", "host.mjs", "wire.mjs", "client.js", "skill.js", "bin", "skills", "icon.svg", "locale", "cordis.patch.yml", "README.md"],
+  "dsh": {"bundle": {"patch": "./cordis.patch.yml"}, "client": {"platform": "web", "immediately": true, "inject": ["@deepseek-ai/dsh-client-ui-conversation", "@deepseek-ai/dsh-client-ui-layout", "@deepseek-ai/dsh-client-connection", "@deepseek-ai/dsh-client-locale"]}}
+}
