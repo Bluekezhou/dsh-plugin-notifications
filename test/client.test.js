@@ -83,3 +83,11 @@ test('view opens the clicked alert, not a newer snapshot, without sending a read
  f.calls[2].ok(snapshot('c',[item(15),item(12)]));await flush();void f.api.viewBanner(clicked);assert.equal(f.state().open,true);assert.equal(f.state().banner,null);assert.equal(f.state().rows[0].id,12);assert.deepEqual(f.calls[4].args,{query:{before:13}});
  f.api.close();f.calls[4].ok(snapshot('c',[item(12)]));await flush();assert.equal(f.state().rows[0].id,15);assert.equal(f.state().banner,null);assert.ok(f.calls.every(c=>c.method==='notifications/list'));
 });
+test('clear read asks for confirmation, then refreshes from the host',async t=>{
+ const f=fixture(t);let asked=0,answer=false;f.win.confirm=q=>{asked++;assert.equal(q,'sure?');return answer;};
+ f.calls[0].ok({...snapshot('a',[{...item(2),readAt:5},item(1)],1),totalCount:2,retention:{readDays:30,maxItems:1000}});await flush();
+ assert.equal(f.state().total,2);assert.deepEqual(f.state().retention,{readDays:30,maxItems:1000});
+ await f.api.clear('sure?');assert.equal(asked,1);assert.equal(f.calls.length,2);
+ answer=true;const run=f.api.clear('sure?');assert.equal(f.calls[2].method,'notifications/clearRead');assert.deepEqual(f.calls[2].args,{});
+ f.calls[2].ok({changed:1});await run;assert.equal(f.state().feedback,'cleared');assert.ok(f.calls[1].signal.aborted);assert.deepEqual(f.calls[3].args,{query:{}});
+});

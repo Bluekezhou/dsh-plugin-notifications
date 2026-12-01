@@ -7,7 +7,7 @@ class Notifications extends TypertRemoteService {
   constructor(ctx, host) {
     super(ctx, 'notifications');
     this.host = host;
-    for (const name of ['list', 'markRead', 'markAllRead']) {
+    for (const name of ['list', 'markRead', 'markAllRead', 'clearRead']) {
       Remote(Notifications.prototype[name], {kind:'method', name, static:false, private:false,
         addInitializer: init => init.call(this)});
     }
@@ -24,6 +24,7 @@ class Notifications extends TypertRemoteService {
   async list(query, signal) { return this.owner('list').list(query, signal); }
   async markRead(id) { return this.owner('markRead').markRead(id); }
   async markAllRead() { return this.owner('markAllRead').markAllRead(); }
+  async clearRead() { return this.owner('clearRead').clearRead(); }
 }
 
 export async function apply(ctx) {

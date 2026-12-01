@@ -9,7 +9,7 @@ import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
-import { startHost } from '../host.mjs';
+import { startHost, RETENTION } from '../host.mjs';
 import { makeRequest, MAX_FRAME, socketPath } from '../wire.mjs';
 
 async function temp(t) {
@@ -21,8 +21,8 @@ async function temp(t) {
   });
   return dir;
 }
-async function listen(t,dir) {
-  const host=await startHost(dir); t.after(()=>host.close()); return host;
+async function listen(t,dir,options) {
+  const host=await startHost(dir,options); t.after(()=>host.close()); return host;
 }
 async function frame(dir,bytes) {
   const socket=createConnection(socketPath(dir));
@@ -134,15 +134,62 @@ test('actual Typert Remote markers, fail-closed principal checks on all methods,
   const old=process.env.DSH_PROFILE_DIR; delete process.env.DSH_PROFILE_DIR;
   try {await apply(ctx);} finally {if(old!==undefined) process.env.DSH_PROFILE_DIR=old;}
   t.after(()=>disposer());
-  assert.deepEqual(remoteMethods(service).map(x=>x.method),['list','markRead','markAllRead']);
+  assert.deepEqual(remoteMethods(service).map(x=>x.method),['list','markRead','markAllRead','clearRead']);
   await send(dir,{title:'secured'});
   for(const peer of [undefined,{principal:{kind:'guest'}}]) {
     ctx.invocation=peer && {peer};
-    for(const [method,args] of [['list',[{}]],['markRead',[1]],['markAllRead',[]]])
+    for(const [method,args] of [['list',[{}]],['markRead',[1]],['markAllRead',[]],['clearRead',[]]])
       await assert.rejects(service[method](...args),{code:'remote-access/denied'});
   }
   ctx.invocation={peer:{principal:{kind:'owner'}}};
   assert.equal((await service.list({})).unreadCount,1);
   assert.deepEqual(await service.markRead(1),{changed:1}); assert.deepEqual(await service.markAllRead(),{changed:0});
   await disposer(); await assert.rejects(lstat(socketPath(dir)),{code:'ENOENT'});
+});
+
+test('retention purges aged read notices and caps total, unread kept first; ids never reused; dedupe survives purge',async t=>{
+  const dir=await temp(t); let clock=1_000_000;
+  const retention={...RETENTION,readMs:1000,maxItems:3,maxTombstones:2,tombstoneMs:5000};
+  const host=await listen(t,dir,{retention,now:()=>clock});
+  for(let i=1;i<=3;i++) await send(dir,{title:String(i),dedupeKey:'k'+i});
+  host.markRead(1); host.markRead(3); clock+=999; assert.deepEqual(host.purge(),{changed:0});
+  clock+=1; const {revision}=await host.list(), woke=host.list({since:revision});
+  assert.deepEqual(host.purge(),{changed:2}); const after=await woke;
+  assert.deepEqual(after.items.map(x=>x.id),[2]); assert.equal(after.totalCount,1); assert.equal(after.unreadCount,1);
+  assert.deepEqual(after.retention,{readDays:0,maxItems:3});
+  assert.deepEqual(await send(dir,{title:'again',dedupeKey:'k3'}),{status:'already_exists',id:3});
+  assert.deepEqual(await send(dir,{title:'4'}),{status:'created',id:4});
+  for(let i=5;i<=7;i++) await send(dir,{title:String(i)});
+  host.markRead(6); await send(dir,{title:'8'}); // cap: oldest read (6) goes first, then oldest unread (2)
+  assert.deepEqual((await host.list()).items.map(x=>x.id),[8,7,5]);
+  assert.deepEqual(await send(dir,{title:'again',dedupeKey:'k2'}),{status:'already_exists',id:2});
+  clock+=5000; host.purge(); // tombstones expire after tombstoneMs
+  assert.deepEqual(await send(dir,{title:'new life',dedupeKey:'k1'}),{status:'created',id:9});
+});
+
+test('clearRead removes only read notices and keeps paging cursors valid',async t=>{
+  const dir=await temp(t), host=await listen(t,dir);
+  for(let i=1;i<=4;i++) await send(dir,{title:String(i),dedupeKey:'c'+i});
+  host.markRead(2); host.markRead(4);
+  assert.deepEqual(host.clearRead(),{changed:2}); assert.deepEqual(host.clearRead(),{changed:0});
+  const page=await host.list(); assert.deepEqual(page.items.map(x=>x.id),[3,1]); assert.equal(page.totalCount,2);
+  assert.deepEqual((await host.list({before:4})).items.map(x=>x.id),[3,1]);
+  assert.deepEqual(await send(dir,{title:'x',dedupeKey:'c4'}),{status:'already_exists',id:4});
+  assert.deepEqual(await send(dir,{title:'5'}),{status:'created',id:5});
+});
+
+test('v1 inbox migrates in place keeping rows, read state, identity and dedupe',async t=>{
+  const dir=await temp(t); await mkdir(dirname(dbPath(dir)),{mode:0o700});
+  const old=new DatabaseSync(dbPath(dir));
+  old.exec(`CREATE TABLE notices(id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, url TEXT,
+    dedupe_key TEXT UNIQUE, created_at INTEGER NOT NULL, read_at INTEGER) STRICT; CREATE INDEX unread ON notices(id) WHERE read_at IS NULL;
+    CREATE TABLE inbox_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1), uuid TEXT NOT NULL) STRICT;
+    INSERT INTO inbox_identity VALUES(1,'00000000-0000-4000-8000-000000000000');
+    INSERT INTO notices VALUES(1,'a','',NULL,'m1',${Date.now()},NULL),(7,'b','',NULL,NULL,${Date.now()},${Date.now()});
+    PRAGMA user_version=1;`); old.close();
+  const host=await listen(t,dir), page=await host.list();
+  assert.equal(page.inboxId,'00000000-0000-4000-8000-000000000000'); assert.deepEqual(page.items.map(x=>[x.id,!!x.readAt]),[[7,true],[1,false]]);
+  assert.deepEqual(await send(dir,{title:'x',dedupeKey:'m1'}),{status:'already_exists',id:1});
+  host.clearRead(); const fresh=await send(dir,{title:'n'}); assert.equal(fresh.status,'created'); assert.ok(fresh.id>7);
+  const db=new DatabaseSync(dbPath(dir)); t.after(()=>db.close()); assert.equal(db.prepare('PRAGMA user_version').get().user_version,2);
 });

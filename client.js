@@ -7,6 +7,8 @@ window.__ModuleLoader__.load({
       zh: { center: '通知中心', unread: '未读', read: '已读', close: '关闭', dismiss: '收起横幅（保留未读）', view: '查看通知', mark: '标为已读', all: '全部标为已读', empty: '还没有通知', loading: '正在读取通知…', retry: '重新连接', offline: '通知同步中断，正在重试。', failed: '操作失败，请重试。', older: '更早的通知', newer: '较新的通知', link: '打开链接（新标签页）' },
       en: { center: 'Notification center', unread: 'Unread', read: 'Read', close: 'Close', dismiss: 'Dismiss banner (keep unread)', view: 'View notifications', mark: 'Mark as read', all: 'Mark all as read', empty: 'No notifications yet', loading: 'Loading notifications…', retry: 'Reconnect', offline: 'Notification sync interrupted. Retrying.', failed: 'Action failed. Please try again.', older: 'Older notifications', newer: 'Newer notifications', link: 'Open link (new tab)' },
     };
+    Object.assign(copy.zh,{clear:'清除已读',clearConfirm:'删除所有已读通知？此操作无法撤销。',cleared:'已清除已读通知。',nothing:'没有可清除的已读通知。',policy:'已读通知保留 {days} 天，最多保留 {max} 条，超出时自动清理最早的通知。'});
+    Object.assign(copy.en,{clear:'Clear read',clearConfirm:'Delete all read notifications? This cannot be undone.',cleared:'Read notifications cleared.',nothing:'No read notifications to clear.',policy:'Read notifications are kept for {days} days, up to {max} in total; the oldest are removed automatically.'});
     Object.assign(copy.zh,{unknown:'未读数待同步',saved:'已标为已读。',savedAll:'已全部标为已读。',unchanged:'已是已读状态。',saving:'正在保存…',cache:'正在显示上次同步的通知。'});
     Object.assign(copy.en,{unknown:'Unread count unavailable',saved:'Marked as read.',savedAll:'All marked as read.',unchanged:'Already marked as read.',saving:'Saving…',cache:'Showing previously synced notifications.'});
     function safeLink(url) {
@@ -31,7 +33,7 @@ window.__ModuleLoader__.load({
     function inbox(rpc, win) {
       const listeners = new Set();
       const state = { getSnapshot: () => s, subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); } };
-      let s = { open: false, count: null, feedback: null, banner: null, rows: [], next: null, previous: false, status: 'loading', paging: false, marking: false, failed: false };
+      let s = { open: false, count: null, total: null, retention: null, feedback: null, banner: null, rows: [], next: null, previous: false, status: 'loading', paging: false, marking: false, failed: false };
       let rev, home, bannerTimer, stack = [], target = [], watch, page, action, timer, backoff = 800, disposed = false;
       const publish = patch => { if (!disposed) { s = { ...s, ...patch }; for (const fn of listeners) fn(); } };
       async function call(method, args, signal) {
@@ -71,7 +73,7 @@ window.__ModuleLoader__.load({
             cursor = rev = p.revision; home = p; backoff = 800;
             if (changed || s.status !== 'ready') {
               if (s.banner && s.banner.id !== p.latestUnread?.id) dismiss();
-              publish({ status: 'ready', count: p.unreadCount });
+              publish({ status: 'ready', count: p.unreadCount, total: p.totalCount ?? null, retention: p.retention ?? null });
               if (live) void showLive(p,request);
               if (target.length) void navigate(target); else showPage(p, []);
             }
@@ -94,9 +96,16 @@ window.__ModuleLoader__.load({
         catch { if (!req.signal.aborted) publish({ failed: true }); }
         finally { if (!req.signal.aborted) publish({ marking: false }); }
       }
+      async function clear(question) {
+        if (s.status !== 'ready' || s.marking || disposed || !win.confirm(question)) return;
+        const req = action = new AbortController(); publish({ marking: true, failed: false, feedback: null });
+        try { const result = await call('clearRead', {}, req.signal); if (!req.signal.aborted) { publish({feedback:result.changed ? 'cleared' : 'nothing'}); target = []; restart(); } }
+        catch { if (!req.signal.aborted) publish({ failed: true }); }
+        finally { if (!req.signal.aborted) publish({ marking: false }); }
+      }
       function offline() { watch?.abort(); win.clearTimeout(timer); publish({status:'offline', count:null, banner:null}); }
       win.addEventListener('offline', offline); win.addEventListener('online', restart); win.addEventListener('pageshow', restart); win.document.addEventListener('visibilitychange', visible); restart();
-      return { state, restart, mark, open() { publish({ open: true, failed: false, feedback:null }); }, viewBanner(b) {
+      return { state, restart, mark, clear, open() { publish({ open: true, failed: false, feedback:null }); }, viewBanner(b) {
           // Use the clicked card, not a potentially newer banner. An exclusive cursor
           // positions the selected record first, even when it lies outside page one.
           dismiss(); publish({open:true, failed:false,feedback:null});
@@ -141,11 +150,12 @@ window.__ModuleLoader__.load({
       });
       return h('dialog',{ref,className:'dsh-n dsh-n-dialog','aria-labelledby':'dsh-n-title',onCancel:e=>{e.preventDefault();api.close();}},
         h('header',null,h('h2',{id:'dsh-n-title'},t('center')),btn(t('close'),api.close,{autoFocus:true})),
-        h('div',{className:'dsh-n-tools dsh-n-msg'},h('span',null,s.count==null?t('unknown'):`${t('unread')} · ${s.count}`),btn(t('all'),()=>api.mark(),{disabled:!s.count||s.marking})),
+        h('div',{className:'dsh-n-tools dsh-n-msg'},h('span',null,s.count==null?t('unknown'):`${t('unread')} · ${s.count}`),h('span',{className:'dsh-n-tools'},btn(t('all'),()=>api.mark(),{disabled:!s.count||s.marking}),btn(t('clear'),()=>api.clear(t('clearConfirm')),{disabled:s.status!=='ready'||s.marking||s.total==null||s.total<=(s.count??0)}))),
         h('div',{role:'status','aria-live':'polite'},(s.marking||s.feedback) && h('p',{className:'dsh-n-msg'},t(s.marking?'saving':s.feedback))),
         s.status==='offline' && h('div',{className:'dsh-n-msg',role:'status'},t('offline'),' ',s.rows.length>0 && t('cache'),' ',btn(t('retry'),api.restart)), s.failed && h('div',{className:'dsh-n-msg',role:'alert'},t('failed')),
         !rows.length && s.status!=='offline' && h('div',{className:'dsh-n-msg',role:'status'},t(s.status==='loading'?'loading':'empty')),
-        rows, (s.previous || s.next) && h('footer',null,btn(t('newer'),api.newer,{disabled:s.paging||!s.previous}),btn(t('older'),api.older,{disabled:s.paging||!s.next})));
+        rows, (s.previous || s.next) && h('footer',null,btn(t('newer'),api.newer,{disabled:s.paging||!s.previous}),btn(t('older'),api.older,{disabled:s.paging||!s.next})),
+        s.retention && h('p',{className:'dsh-n-msg'},h('small',null,t('policy').replace('{days}',s.retention.readDays).replace('{max}',s.retention.maxItems))));
     }
     function Overlay({ t, useInbox, api }) {
       const s = useInbox(s => s), b = s.banner;

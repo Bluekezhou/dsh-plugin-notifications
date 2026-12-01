@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "DSH Notification Center",
-    "description": "Receive notifications for this profile. Use the bell at the top right of a conversation to browse history and mark messages as read across browsers. Unread messages are waiting when you reopen DSH."
+    "description": "Receive notifications for this profile. Use the bell at the top right of a conversation to browse history and mark messages as read across browsers. Unread messages are waiting when you reopen DSH. Read notifications are cleaned up after 30 days, keeping at most 1000."
   }
 }
