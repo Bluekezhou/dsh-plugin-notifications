@@ -1,8 +1,8 @@
 window.__ModuleLoader__.load({
   id: 'dsh-plugin-notifications',
   factory(require) {
-    const { createElement: h, useEffect, useRef } = require('react');
-    const ns = 'dsh-notifications';
+    const { createElement: h, useEffect, useRef, useState } = require('react');
+    const ns = 'dsh-notifications', settings = 'dsh-notifications-settings';
     const copy = {
       zh: { center: '通知中心', unread: '未读', read: '已读', close: '关闭', dismiss: '收起横幅（保留未读）', view: '查看通知', mark: '标为已读', all: '全部标为已读', empty: '还没有通知', loading: '正在读取通知…', retry: '重新连接', offline: '通知同步中断，正在重试。', failed: '操作失败，请重试。', older: '更早的通知', newer: '较新的通知', link: '打开链接（新标签页）' },
       en: { center: 'Notification center', unread: 'Unread', read: 'Read', close: 'Close', dismiss: 'Dismiss banner (keep unread)', view: 'View notifications', mark: 'Mark as read', all: 'Mark all as read', empty: 'No notifications yet', loading: 'Loading notifications…', retry: 'Reconnect', offline: 'Notification sync interrupted. Retrying.', failed: 'Action failed. Please try again.', older: 'Older notifications', newer: 'Newer notifications', link: 'Open link (new tab)' },
@@ -11,10 +11,18 @@ window.__ModuleLoader__.load({
     Object.assign(copy.en,{clear:'Clear read',clearConfirm:'Delete all read notifications? This cannot be undone.',cleared:'Read notifications cleared.',nothing:'No read notifications to clear.',policy:'Read notifications are kept for {days} days, up to {max} in total; the oldest are removed automatically.'});
     Object.assign(copy.zh,{unknown:'未读数待同步',saved:'已标为已读。',savedAll:'已全部标为已读。',unchanged:'已是已读状态。',saving:'正在保存…',cache:'正在显示上次同步的通知。'});
     Object.assign(copy.en,{unknown:'Unread count unavailable',saved:'Marked as read.',savedAll:'All marked as read.',unchanged:'Already marked as read.',saving:'Saving…',cache:'Showing previously synced notifications.'});
+    // Levels and the phone leg of each notification.
+    Object.assign(copy.zh,{levelInfo:'仅收件箱',levelNotify:'手机通知',levelAlarm:'闹钟',phoneSent:'已推送手机',phonePending:'等待推送手机…',phoneScheduled:'已定时推送手机',phoneFailed:'手机推送失败',phoneSkipped:'免打扰时段，未推送手机',phoneUnconfigured:'未配置手机推送',phoneReadFirst:'推送前已在网页端读过，未推送手机'});
+    Object.assign(copy.en,{levelInfo:'Inbox only',levelNotify:'Phone notice',levelAlarm:'Alarm',phoneSent:'Pushed to phone',phonePending:'Waiting to push to phone…',phoneScheduled:'Scheduled for the phone',phoneFailed:'Phone push failed',phoneSkipped:'Quiet hours: not pushed',phoneUnconfigured:'Phone push not configured',phoneReadFirst:'Read on the web before the push; not pushed'});
+    // Settings section.
+    Object.assign(copy.zh,{settingsTitle:'通知与手机推送',settingsIntro:'notify 和 alarm 级别的通知会同时推送到手机；免打扰时段内 notify 只进收件箱，alarm 照常响。Topic 就是密码，只保存在本机凭据里。',enabled:'启用手机推送',server:'ntfy 服务器',topic:'Topic（即密码）',topicHint:'当前：{masked}。留空保存则清除。',token:'访问令牌（可选，自建服务器用）',quiet:'免打扰时段',quietStart:'开始',quietEnd:'结束',quietOff:'关闭',timeZone:'时区',ackBase:'「知道了」回调地址',ackBaseHint:'手机点「知道了」时访问的 DSH 地址；留空用原生地址。手机需能连到该地址（同一内网或 VPN）。',save:'保存',testNotify:'发送 notify 测试',testAlarm:'发送 alarm 测试',testOk:'已交给推送服务器（回执 {id}）。',testFail:'推送失败：{error}',unconfigured:'尚未启用或未填写 Topic / 服务器，手机推送不会发送。',invalid:'填写有误，请检查后重试。',unavailable:'当前 profile 无法保存这项设置。'});
+    Object.assign(copy.en,{settingsTitle:'Notifications and phone push',settingsIntro:'notify and alarm levels also reach your phone. During quiet hours notify stays in the inbox while alarm still rings. The topic is the password and is kept in the local credential store.',enabled:'Enable phone push',server:'ntfy server',topic:'Topic (acts as the password)',topicHint:'Current: {masked}. Save empty to clear.',token:'Access token (optional, self-hosted servers)',quiet:'Quiet hours',quietStart:'Start',quietEnd:'End',quietOff:'Off',timeZone:'Time zone',ackBase:'"Acknowledged" callback URL',ackBaseHint:'The DSH address the phone opens when you tap Acknowledged; empty uses the native origin. The phone must reach it (same LAN or VPN).',save:'Save',testNotify:'Send notify test',testAlarm:'Send alarm test',testOk:'Handed to the push server (receipt {id}).',testFail:'Push failed: {error}',unconfigured:'Not enabled, or topic / server missing: nothing will be pushed.',invalid:'Some values are invalid. Check and retry.',unavailable:'This setting cannot be saved in this profile.'});
     function safeLink(url) {
       if (typeof url !== 'string' || !/^https:\/\//i.test(url) || /[\s\\\u0000-\u001f\u007f]/u.test(url)) return null;
       try { const u = new URL(url); return u.protocol === 'https:' && !u.username && !u.password && u.hostname ? u.href : null; } catch { return null; }
     }
+    const levelKey = n => n?.level === 'alarm' ? 'levelAlarm' : n?.level === 'notify' ? 'levelNotify' : 'levelInfo';
+    const phoneKey = p => !p ? null : p.status==='failed' && p.error==='unconfigured' ? 'phoneUnconfigured' : p.status==='failed' && p.error==='read' ? 'phoneReadFirst' : ({sent:'phoneSent',scheduled:'phoneScheduled',pending:'phonePending',failed:'phoneFailed',skipped:'phoneSkipped'})[p.status] ?? 'phoneFailed';
     // Atomically share only a high-water ID (no notification content) between
     // tabs on this origin. A single readwrite transaction serializes claimants.
     async function claim(win, inboxId, id) {
@@ -131,6 +139,12 @@ window.__ModuleLoader__.load({
       .dsh-n h2,.dsh-n h3{margin:0;font-size:1em}.dsh-n h2{font-size:1.12em}.dsh-n article+article{border-top:1px solid var(--dsw-alias-border-l1)}
       .dsh-n small{color:var(--dsw-alias-label-secondary)}.dsh-n p{white-space:pre-wrap;margin:6px 0}.dsh-n a{color:var(--dsw-alias-brand-primary)}.dsh-n-banner h3,.dsh-n-banner p{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
       .dsh-n-bell,.dsh-n button,.dsh-n a{touch-action:manipulation}.dsh-n-dialog{scroll-padding-block-start:72px}.dsh-n :focus-visible,.dsh-n-bell:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}
+      .dsh-n-tag{display:inline-block;padding:0 6px;border-radius:6px;font-size:11px;line-height:18px;border:1px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-secondary)}.dsh-n-tag-alarm{color:var(--dsw-alias-brand-primary);border-color:currentColor}
+      .dsh-n-phone-failed{color:var(--dsw-alias-label-primary)}
+      .dsh-n-settings{max-width:40rem;overflow-wrap:anywhere;font:inherit;color:var(--dsw-alias-label-primary)}.dsh-n-settings h2{font:var(--dsw-font-base-strong-16,600 16px/1.5 sans-serif);margin:0 0 8px}.dsh-n-settings p{color:var(--dsw-alias-label-secondary);margin:0 0 12px}
+      .dsh-n-settings label{display:grid;grid-template-columns:minmax(9rem,14rem) 1fr;align-items:center;gap:8px;margin:8px 0}.dsh-n-settings input[type=text],.dsh-n-settings input[type=password]{font:inherit;padding:6px 8px;min-width:0;color:inherit;background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l2);border-radius:6px}
+      .dsh-n-settings .dsh-n-settings-check{display:flex;align-items:center;gap:8px;margin:8px 0}.dsh-n-settings .dsh-n-settings-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}.dsh-n-settings .dsh-n-settings-row input{width:6rem}
+      .dsh-n-settings button{font:inherit;color:inherit;border:1px solid var(--dsw-alias-border-l2);border-radius:6px;background:var(--dsw-alias-bg-layer-1);padding:6px 12px;min-height:34px;cursor:pointer}.dsh-n-settings button:disabled{opacity:.55;cursor:default}
       @media(any-pointer:coarse){.dsh-n-bell,.dsh-n button,.dsh-n a{box-sizing:border-box;min-width:44px;min-height:44px}.dsh-n a{display:inline-flex;align-items:center}}
     `;
     const btn = (text, fn, opts = {}) => h('button', { type:'button', onClick:fn, ...opts }, text);
@@ -143,9 +157,10 @@ window.__ModuleLoader__.load({
       const ref = useRef(null);
       useEffect(() => { const el=ref.current; el.showModal(); return () => { el.close(); if (!document.activeElement || document.activeElement===document.body) document.getElementById('dsh-notices-trigger')?.focus(); }; }, []);
       const rows = s.rows.map(n => {
-        const link = safeLink(n.url), date = new Date(n.createdAt);
-        return h('article',{key:n.id}, h('div',{className:'dsh-n-tools'}, h('h3',null,n.title), h('small',null,t(n.readAt==null?'unread':'read'))),
-          h('small',null,h('time',{dateTime:date.toISOString()},date.toLocaleString(document.documentElement.lang || undefined))), n.body && h('p',null,n.body),
+        const link = safeLink(n.url), date = new Date(n.createdAt), phoneKey_ = phoneKey(n.phone);
+        return h('article',{key:n.id}, h('div',{className:'dsh-n-tools'}, h('h3',null,n.title), h('span',{className:'dsh-n-tools'}, h('span',{className:n.level==='alarm'?'dsh-n-tag dsh-n-tag-alarm':'dsh-n-tag',title:n.level==='info'?undefined:t(levelKey(n))},t(levelKey(n))), h('small',null,t(n.readAt==null?'unread':'read')))),
+          h('small',null,h('time',{dateTime:date.toISOString()},date.toLocaleString(document.documentElement.lang || undefined)), phoneKey_ && [' · ', h('span',{className:phoneKey_==='phoneFailed'?'dsh-n-phone-failed':undefined,title:n.phone?.error??undefined}, t(phoneKey_))]),
+          n.body && h('p',null,n.body),
           h('div',{className:'dsh-n-tools'}, link && h('a',{href:link,target:'_blank',rel:'noopener noreferrer','aria-label':`${t('link')} · ${n.title} · ${new URL(link).host}`},t('link'),' · ',new URL(link).host), n.readAt==null && btn(t('mark'),()=>api.mark(n.id),{disabled:s.marking||s.status!=='ready','aria-label':`${t('mark')} · ${n.title}`})));
       });
       return h('dialog',{ref,className:'dsh-n dsh-n-dialog','aria-labelledby':'dsh-n-title',onCancel:e=>{e.preventDefault();api.close();}},
@@ -160,11 +175,58 @@ window.__ModuleLoader__.load({
     function Overlay({ t, useInbox, api }) {
       const s = useInbox(s => s), b = s.banner;
       return h(require('react').Fragment,null,h('style',null,css), s.open ? h(Panel,{t,api,s}) : b && h('aside',{className:'dsh-n dsh-n-banner','aria-label':t('center')},
-        h('div',{role:'status'},h('small',null,t('unread'),' · ',s.count),h('h3',null,b.title),b.body && h('p',null,b.body)),h('div',{className:'dsh-n-tools'},btn(t('view'),()=>api.viewBanner(b),{'aria-label':`${t('view')} · ${b.title}`}),btn('×',api.dismiss,{'aria-label':t('dismiss'),title:t('dismiss')}))));
+        h('div',{role:'status'},h('small',null,t('unread'),' · ',s.count,' · ',t(levelKey(b))),h('h3',null,b.title),b.body && h('p',null,b.body)),h('div',{className:'dsh-n-tools'},btn(t('view'),()=>api.viewBanner(b),{'aria-label':`${t('view')} · ${b.title}`}),btn('×',api.dismiss,{'aria-label':t('dismiss'),title:t('dismiss')}))));
+    }
+    // Settings → Notifications: phone channel, quiet hours, and live test pushes.
+    // Every operation is the owner-only Host method behind it; the panel adds no logic.
+    function Settings({ t, rpc }) {
+      const [config, setConfig] = useState(null), [form, setForm] = useState(null), [busy, setBusy] = useState(false), [message, setMessage] = useState(null);
+      const abort = useRef(null);
+      const run = async (fn) => {
+        if (busy) return; const ctl = abort.current = new AbortController(); setBusy(true); setMessage(null);
+        try { const value = await fn(ctl.signal); if (!ctl.signal.aborted) return value; }
+        catch (err) { if (!ctl.signal.aborted) setMessage({ kind: 'error', key: /remote-access\/denied|HTTP (401|403)\b/.test(err.message) ? 'failed' : /input-invalid/.test(err.message) ? 'invalid' : /unavailable/.test(err.message) ? 'unavailable' : 'failed' }); }
+        finally { if (!ctl.signal.aborted) setBusy(false); }
+      };
+      useEffect(() => { const ctl = new AbortController(); (async () => {
+        try { const r = await rpc.call('/api', 'notifications/phoneConfig', { args: {} }, ctl.signal); if (!r.ok) throw Error(r.error?.code || 'rpc'); if (!ctl.signal.aborted) setConfig(r.value); }
+        catch (err) { if (!ctl.signal.aborted) setMessage({ kind: 'error', key: 'failed' }); }
+      })(); return () => ctl.abort(); }, [rpc]);
+      useEffect(() => { if (config) setForm({ enabled: config.enabled, server: config.server, topic: '', token: '', quietStart: config.quietStart, quietEnd: config.quietEnd, timeZone: config.timeZone, ackBase: config.ackBase ?? '' }); }, [config]);
+      if (!form) return h('section', { className: 'dsh-n-settings', id: settings }, h('style', null, css), h('h2', null, t('settingsTitle')), h('p', { role: 'status' }, t(message?.key ?? 'loading')));
+      const field = (key, label, props = {}) => h('label', null, h('span', null, t(label)), h('input', { type: props.type ?? 'text', value: form[key], disabled: busy, autoComplete: 'off', spellCheck: false, ...props, onChange: e => setForm({ ...form, [key]: e.target.value }) }));
+      const save = () => run(async signal => {
+        const patch = { enabled: form.enabled, server: form.server, timeZone: form.timeZone, quietStart: form.quietStart, quietEnd: form.quietEnd, ackBase: form.ackBase };
+        if (form.topic !== '' || config.topicMasked === '') patch.topic = form.topic;
+        if (form.token !== '') patch.token = form.token;
+        const r = await rpc.call('/api', 'notifications/savePhone', { args: { patch } }, signal);
+        if (!r.ok) throw Error(r.error?.code || 'rpc');
+        if (!signal.aborted) { setConfig(r.value); setMessage({ kind: 'ok', key: 'saved' }); }
+      });
+      const test = level => run(async signal => {
+        const r = await rpc.call('/api', 'notifications/test', { args: { input: { level } } }, signal);
+        if (!r.ok) throw Error(r.error?.code || 'rpc');
+        if (signal.aborted) return;
+        setMessage(r.value.ok ? { kind: 'ok', text: t('testOk').replace('{id}', r.value.receipt ?? '—') } : { kind: 'error', text: r.value.error === 'unconfigured' ? t('unconfigured') : t('testFail').replace('{error}', r.value.error ?? '') });
+      });
+      return h('section', { className: 'dsh-n-settings', id: settings }, h('style', null, css), h('h2', null, t('settingsTitle')), h('p', null, t('settingsIntro')),
+        config && !config.configured && h('p', { role: 'status' }, t('unconfigured')),
+        message && h('p', { role: message.kind === 'error' ? 'alert' : 'status' }, message.text ?? t(message.key)),
+        h('div', { className: 'dsh-n-settings-check' }, h('input', { id: settings + '-enabled', type: 'checkbox', checked: form.enabled, disabled: busy, onChange: e => setForm({ ...form, enabled: e.target.checked }) }), h('label', { htmlFor: settings + '-enabled' }, t('enabled'))),
+        field('server', 'server', { placeholder: 'https://ntfy.sh' }),
+        field('topic', 'topic', { type: 'password', placeholder: 'dsh-…', autoComplete: 'new-password' }),
+        h('p', null, h('small', null, t('topicHint').replace('{masked}', config?.topicMasked ?? ''))),
+        field('token', 'token', { type: 'password', autoComplete: 'new-password' }),
+        h('div', { className: 'dsh-n-settings-row' }, h('span', null, t('quiet')), field('quietStart', 'quietStart', { placeholder: '23:00', 'aria-label': t('quietStart') }), h('span', null, '–'), field('quietEnd', 'quietEnd', { placeholder: '07:00', 'aria-label': t('quietEnd') }), h('small', null, config?.quiet ? '' : t('quietOff'))),
+        field('timeZone', 'timeZone', { placeholder: 'Asia/Shanghai' }),
+        field('ackBase', 'ackBase', { placeholder: 'http://172.21.80.197:7891' }), h('p', null, h('small', null, t('ackBaseHint'))),
+        h('div', { className: 'dsh-n-settings-row' }, btn(t('save'), save, { disabled: busy, type: 'submit' }), btn(t('testNotify'), () => test('notify'), { disabled: busy || !config?.configured }), btn(t('testAlarm'), () => test('alarm'), { disabled: busy || !config?.configured })));
     }
     return { inject:['slots','locale','connection'], apply(ctx) {
       ctx.effect(() => ctx.locale.register(ns,copy)); let api;
       ctx.effect(() => { api=inbox(ctx.connection.rpc,window); return api.dispose; });
+      ctx.effect(() => ctx.slots.inject('settings.section', () => ctx.slots.register({ name:'settings.section', id:settings, order:30, label:()=>ctx.locale.bind(ns)('settingsTitle') }, SettingsPanel)));
+      function SettingsPanel() { return h(Settings, { t: ctx.locale.bind(ns), rpc: ctx.connection.rpc }); }
       for(const [name,component] of [['conversation.session.header.utilities',Bell],['shell.overlay',Overlay]]) ctx.slots.inject(name,()=>ctx.slots.register({ name,id:ns,order:component===Bell?-1000:50,locale:ns,inject:()=>({hooks:{inbox:api.state},api}) },component));
     } };
   },

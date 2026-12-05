@@ -118,33 +118,55 @@ test('reclaims crashed socket and isolates profiles',async t=>{
 });
 
 test('actual Typert Remote markers, fail-closed principal checks on all methods, owner round trip and effect cleanup',async t=>{
-  // Load the workspace plugin against the installed peer without installing anything in a profile.
-  const here=createRequire(import.meta.url), pkg='@deepseek-ai/dsh-typert-protocol';
-  let manifest;
-  try { manifest=here.resolve(pkg+'/package.json',{paths:[process.env.DSH_INSTALL_DIR ?? '.', '.']}); }
-  catch { return t.skip('DSH Typert peer not installed'); }
+  // Load the workspace plugin against the installed peers without installing anything in a profile.
+  const here=createRequire(import.meta.url);
+  const peers=['@deepseek-ai/dsh-typert-protocol','@deepseek-ai/schemastery','@deepseek-ai/dsh-credentials'];
+  let manifest, peersDir={};
+  try { for(const pkg of peers) peersDir[pkg]=dirname(here.resolve(pkg+'/package.json',{paths:[process.env.DSH_INSTALL_DIR ?? '.', '.']})); manifest=peersDir[peers[0]]; }
+  catch { return t.skip('DSH Typert peers not installed'); }
   const dir=await temp(t), pkgDir=join(dir,'bundle');
   await mkdir(join(pkgDir,'node_modules','@deepseek-ai'),{recursive:true});
-  await symlink(dirname(manifest),join(pkgDir,'node_modules',pkg),'dir');
+  for(const pkg of peers) await symlink(peersDir[pkg],join(pkgDir,'node_modules',pkg),'dir');
   for(const name of ['index.js','host.mjs','wire.mjs','package.json']) await copyFile(new URL('../'+name,import.meta.url),join(pkgDir,name));
   const {apply}=await import(pathToFileURL(join(pkgDir,'index.js')));
-  const {remoteMethods}=createRequire(join(pkgDir,'index.js'))(pkg);
-  let service,disposer;
-  const ctx={profileContext:{dir},reflect:{provide(name,value){assert.equal(name,'notifications');service=value;}},effect(fn){disposer=fn();}};
+  const {remoteMethods}=createRequire(join(pkgDir,'index.js'))(peers[0]);
+  let service, stored={}; const disposers=[]; const records=new Map(), routes=[];
+  const ctx={profileContext:{dir},reflect:{provide(name,value){assert.equal(name,'notifications');service=value;}},effect(fn){disposers.push(fn());},
+    get(name){
+      if(name==='configEditor') return {async edit(entry,fn){assert.equal(entry,'row');stored=fn(stored);}};
+      if(name==='credentials') return {async readRecord(key){return records.get(String(key));},async modifyRecord(key,fn){const next=await fn(records.get(String(key)));if(next) records.set(String(key),next);},async deleteRecord(key){records.delete(String(key));}};
+      if(name==='webServer') return {getOrigin:()=> 'http://127.0.0.1:7891', register(route){routes.push(route);return ()=>{};}};
+    }, fiber:{entry:'row'}, on(){return ()=>{};}};
   const old=process.env.DSH_PROFILE_DIR; delete process.env.DSH_PROFILE_DIR;
-  try {await apply(ctx);} finally {if(old!==undefined) process.env.DSH_PROFILE_DIR=old;}
-  t.after(()=>disposer());
-  assert.deepEqual(remoteMethods(service).map(x=>x.method),['list','markRead','markAllRead','clearRead']);
+  try {await apply(ctx,{phoneEnabled:true});} finally {if(old!==undefined) process.env.DSH_PROFILE_DIR=old;}
+  t.after(async()=>{for(const d of disposers.reverse()) await d?.();});
+  const methods=['list','markRead','markAllRead','clearRead','test','phoneConfig','savePhone'];
+  assert.deepEqual(remoteMethods(service).map(x=>x.method),methods);
   await send(dir,{title:'secured'});
   for(const peer of [undefined,{principal:{kind:'guest'}}]) {
     ctx.invocation=peer && {peer};
-    for(const [method,args] of [['list',[{}]],['markRead',[1]],['markAllRead',[]],['clearRead',[]]])
+    for(const [method,args] of [['list',[{}]],['markRead',[1]],['markAllRead',[]],['clearRead',[]],['test',[{level:'alarm'}]],['phoneConfig',[]],['savePhone',[{enabled:false}]]])
       await assert.rejects(service[method](...args),{code:'remote-access/denied'});
   }
   ctx.invocation={peer:{principal:{kind:'owner'}}};
   assert.equal((await service.list({})).unreadCount,1);
   assert.deepEqual(await service.markRead(1),{changed:1}); assert.deepEqual(await service.markAllRead(),{changed:0});
-  await disposer(); await assert.rejects(lstat(socketPath(dir)),{code:'ENOENT'});
+  // Phone settings: masked secrets only, validated writes, and the token-only ack route.
+  assert.deepEqual(await service.phoneConfig(),{enabled:true,server:'https://ntfy.sh',timeZone:'Asia/Shanghai',quietStart:'',quietEnd:'',ackBase:'http://127.0.0.1:7891',configured:false,topicMasked:'',tokenSet:false,quiet:false});
+  assert.deepEqual(await service.test({level:'alarm'}),{ok:false,error:'unconfigured',receipt:null});
+  await assert.rejects(service.test('nope'),{name:'TypeError'});
+  await assert.rejects(service.savePhone({bogus:1}),{code:'notifications/input-invalid'});
+  await assert.rejects(service.savePhone({topic:'has spaces'}),{code:'notifications/input-invalid'});
+  await assert.rejects(service.savePhone({quietStart:'25:00'}),{code:'notifications/input-invalid'});
+  const saved=await service.savePhone({enabled:true,topic:'dsh-abcdefgh1234',token:'tkn',quietStart:'23:00',quietEnd:'07:00'});
+  assert.equal(saved.configured,true); assert.equal(saved.topicMasked,'dsh-…1234'); assert.equal(saved.tokenSet,true); assert.equal(saved.quiet,true);
+  assert.deepEqual(records.get('dsh-plugin-notifications/phone'),{kind:'grant',payload:{topic:'dsh-abcdefgh1234',token:'tkn'}});
+  assert.deepEqual(stored,{phoneEnabled:true,phoneQuietStart:'23:00',phoneQuietEnd:'07:00'});
+  assert.equal(routes.length,1); assert.equal(routes[0].kind,'prefix'); assert.equal(routes[0].path,'/notifications/ack'); assert.equal(typeof routes[0].handler,'function');
+  const answer = async (method) => { let body; const req={url:`/notifications/ack/${method==='POST'?'':'not-a-'}token`,method,resume(){}}, res={status:0,headers:{},writeHead(s,h){this.status=s;Object.assign(this.headers,h);},end(b){body=b;}}; await routes[0].handler(req,res); return {status:res.status,headers:res.headers,body}; };
+  for (const method of ['GET','POST']) { const r=await answer(method); assert.equal(r.status,200); assert.equal(r.headers['cache-control'],'no-store'); assert.match(r.body,/已经处理过/); }
+  assert.equal((await answer('HEAD')).body, undefined);
+  await disposers[0](); await assert.rejects(lstat(socketPath(dir)),{code:'ENOENT'});
 });
 
 test('retention purges aged read notices and caps total, unread kept first; ids never reused; dedupe survives purge',async t=>{
@@ -191,5 +213,7 @@ test('v1 inbox migrates in place keeping rows, read state, identity and dedupe',
   assert.equal(page.inboxId,'00000000-0000-4000-8000-000000000000'); assert.deepEqual(page.items.map(x=>[x.id,!!x.readAt]),[[7,true],[1,false]]);
   assert.deepEqual(await send(dir,{title:'x',dedupeKey:'m1'}),{status:'already_exists',id:1});
   host.clearRead(); const fresh=await send(dir,{title:'n'}); assert.equal(fresh.status,'created'); assert.ok(fresh.id>7);
-  const db=new DatabaseSync(dbPath(dir)); t.after(()=>db.close()); assert.equal(db.prepare('PRAGMA user_version').get().user_version,2);
+  const db=new DatabaseSync(dbPath(dir)); t.after(()=>db.close()); assert.equal(db.prepare('PRAGMA user_version').get().user_version,3);
+  assert.deepEqual({...db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='deliveries'`).get()},{name:'deliveries'});
+  assert.equal(db.prepare('SELECT level FROM notices WHERE id=1').get().level,'info');
 });

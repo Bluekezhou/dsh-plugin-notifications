@@ -18,8 +18,8 @@ function fixture(t, indexedDB=fakeIDB()) {
   const rpc={call(channel,method,payload,signal){assert.equal(channel,'/api');return new Promise((resolve,reject)=>{
     calls.push({method,args:JSON.parse(JSON.stringify(payload.args)),signal,ok:v=>resolve({ok:true,value:v}),fail:reject});
   });}};
-  plugin.apply({connection:{rpc},locale:{register(){return ()=>{};}},effect(fn){effects.push(fn());},slots:{inject(n,fn){fn();},register(opts){if(opts.name==='conversation.session.header.utilities') assert.equal(opts.order,-1000); slots[opts.name]=opts.inject();}}});
-  assert.deepEqual(Object.keys(slots).sort(),['conversation.session.header.utilities','shell.overlay']);
+  plugin.apply({connection:{rpc},locale:{register(){return ()=>{};}},effect(fn){effects.push(fn());},slots:{inject(n,fn){fn();return ()=>{};},register(opts){if(opts.name==='conversation.session.header.utilities') assert.equal(opts.order,-1000); slots[opts.name]=opts.inject?opts.inject():null;}}});
+  assert.deepEqual(Object.keys(slots).sort(),['conversation.session.header.utilities','settings.section','shell.overlay']);
   const {api,hooks}=slots['shell.overlay'];assert.equal(slots['conversation.session.header.utilities'].hooks.inbox,hooks.inbox);
   const dispose=()=>effects.splice(0).reverse().forEach(fn=>fn());t.after(dispose);
   return {api,win,doc,calls,timers,dispose,state:hooks.inbox.getSnapshot};

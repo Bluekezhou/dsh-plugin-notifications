@@ -2,8 +2,8 @@
 import { createConnection } from 'node:net';
 import { socketPath, makeRequest } from '../wire.mjs';
 
-const usage = 'Usage: dsh-notify send --title TEXT [--body TEXT] [--url HTTPS_URL] [--dedupe-key KEY] [--json]';
-const fields = new Map([['--title','title'], ['--body','body'], ['--url','url'], ['--dedupe-key','dedupeKey']]);
+const usage = 'Usage: dsh-notify send --title TEXT [--body TEXT] [--url HTTPS_URL] [--dedupe-key KEY] [--level info|notify|alarm] [--at ISO8601] [--repeat SECONDSxCOUNT] [--json]';
+const fields = new Map([['--title','title'], ['--body','body'], ['--url','url'], ['--dedupe-key','dedupeKey'], ['--level','level'], ['--at','at'], ['--repeat','repeat']]);
 class InputError extends Error {}
 function parse(args) {
   if (args.shift() !== 'send') throw new InputError('Expected the send command.');
@@ -18,8 +18,11 @@ function parse(args) {
     if (value === undefined || (i === -1 && value.startsWith('--'))) throw new InputError('Option requires a value (use --flag=value for text beginning with --).');
     values[fields.get(flag)] = value;
   }
+  // Timing and repeat options only mean something on the phone: infer the level.
+  if (values.repeat && !values.level) values.level = 'alarm';
+  else if (values.at && !values.level) values.level = 'notify';
   let request;
-  try { request = makeRequest(values); } catch { throw new InputError('Invalid notification fields; check title, lengths and HTTPS URL.'); }
+  try { request = makeRequest(values); } catch { throw new InputError('Invalid notification fields; check title, lengths, HTTPS URL, level, at and repeat.'); }
   return { request, json: seen.has('--json') };
 }
 

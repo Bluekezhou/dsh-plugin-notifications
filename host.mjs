@@ -3,11 +3,11 @@ import {once} from 'node:events';
 import {dirname, join} from 'node:path';
 import {chmodSync, closeSync, constants, lstatSync, mkdirSync, openSync, unlinkSync} from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
-import {randomUUID} from 'node:crypto';
-import {MAX_FRAME, parseRequest, socketPath} from './wire.mjs';
+import {randomBytes, randomUUID} from 'node:crypto';
+import {LEVELS, MAX_FRAME, parseRequest, socketPath} from './wire.mjs';
 
-const cols='id,title,body,url,created_at AS createdAt,read_at AS readAt';
-const checkId = id => {if (!Number.isSafeInteger(id) || id < 1) throw new TypeError('Invalid notification id');};
+const cols='id,title,body,url,created_at AS createdAt,read_at AS readAt,level';
+const checkId = id => {if (!Number.isSafeInteger(id) || id<1) throw new TypeError('Invalid notification id');};
 function prepareFiles(profileDir,dir) {
   const uid=process.getuid(), profile=lstatSync(profileDir);
   if (!profile.isDirectory() || profile.uid!==uid || (profile.mode&0o022)) throw Error('Unsafe profile directory');
@@ -35,25 +35,60 @@ const INDEXES=`CREATE INDEX IF NOT EXISTS unread ON notices(id) WHERE read_at IS
     CREATE INDEX IF NOT EXISTS read_age ON notices(read_at) WHERE read_at IS NOT NULL;
     CREATE TABLE IF NOT EXISTS dedupe_tombstones(dedupe_key TEXT PRIMARY KEY, id INTEGER NOT NULL, purged_at INTEGER NOT NULL) STRICT;
     CREATE INDEX IF NOT EXISTS tombstone_age ON dedupe_tombstones(purged_at);`;
+// v3: the level travels with the notice; one delivery row per (notice, channel).
+// States: pending (due now or retrying), scheduled (handed to the push server),
+// sent (delivered; next_at set while repeating), failed (permanent), skipped (policy).
+const V3=`ALTER TABLE notices ADD COLUMN level TEXT NOT NULL DEFAULT 'info';
+  CREATE TABLE deliveries(
+    notice_id INTEGER NOT NULL, channel TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+    next_at INTEGER, scheduled_for INTEGER, repeat_left INTEGER NOT NULL DEFAULT 0, repeat_interval_ms INTEGER,
+    error TEXT, receipt TEXT, ack_token TEXT, updated_at INTEGER NOT NULL, PRIMARY KEY(notice_id, channel)) STRICT;
+  CREATE INDEX delivery_due ON deliveries(next_at);
+  PRAGMA user_version=3;`;
+export const CHANNEL='phone';
+const BACKOFF=[5000,15000,60000,300000,900000];
+const ACK_TOKEN=/^[A-Za-z0-9_-]{22,64}$/;
 
 function migrate(db) {
   const version=db.prepare('PRAGMA user_version').get().user_version;
-  if (version>2) throw Error('Unsupported database version');
+  if (version>3) throw Error('Unsupported database version');
   if (version===0) db.exec(SCHEMA);
   // v1 ids lacked AUTOINCREMENT: deleting the newest row would let SQLite reuse
   // its id, breaking client cursors and banner high-water marks. Rebuild once.
   if (version===1) db.exec(`DROP INDEX IF EXISTS unread; ALTER TABLE notices RENAME TO notices_v1; ${SCHEMA}
     INSERT INTO notices(id,title,body,url,dedupe_key,created_at,read_at) SELECT id,title,body,url,dedupe_key,created_at,read_at FROM notices_v1;
     DROP TABLE notices_v1;`);
-  db.exec(`${INDEXES} CREATE TABLE IF NOT EXISTS inbox_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1), uuid TEXT NOT NULL) STRICT;
-    PRAGMA user_version=2;`);
+  db.exec(`${INDEXES} CREATE TABLE IF NOT EXISTS inbox_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1), uuid TEXT NOT NULL) STRICT;`);
+  if (version<3) db.exec(V3);
 }
 
-function openStore(file,{retention=RETENTION,now=Date.now}={}) {
+// Quiet hours demote `notify` to the inbox only; `alarm` always rings. The window
+// is wall-clock HH:mm in one IANA zone and may cross midnight.
+export function makePolicy({timeZone='Asia/Shanghai', quietStart='', quietEnd=''}={}) {
+  const hm=/^([01]\d|2[0-3]):([0-5]\d)$/, a=hm.exec(quietStart??''), b=hm.exec(quietEnd??'');
+  let formatter=null;
+  try {formatter=new Intl.DateTimeFormat('en-GB',{timeZone,hour:'2-digit',minute:'2-digit',hourCycle:'h23'});} catch {}
+  const localMinutes = date => {
+    if (!formatter) return null;
+    const parts=formatter.formatToParts(date); let h=null,m=null;
+    for (const p of parts) {if (p.type==='hour') h=Number(p.value); else if (p.type==='minute') m=Number(p.value);}
+    return h==null||m==null ? null : h*60+m;
+  };
+  if (!a || !b || !formatter) return {timeZone,quiet:false,start:null,end:null,localMinutes,demote:level=>level,inQuiet:()=>false};
+  const start=Number(a[1])*60+Number(a[2]), end=Number(b[1])*60+Number(b[2]);
+  function inQuiet(date) {
+    if (start===end) return false;
+    const m=localMinutes(date); if (m==null) return false;
+    return start<end ? m>=start && m<end : m>=start || m<end;
+  }
+  return {timeZone,quiet:true,start,end,localMinutes,inQuiet,demote:(level,date)=>level==='notify' && inQuiet(date) ? 'info' : level};
+}
+
+function openStore(file,{retention=RETENTION,now=Date.now,channels=[],policy=makePolicy(),ackBase=null}={}) {
   const db=new DatabaseSync(file);
   try {
     db.exec('PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;');
-    if (db.prepare('PRAGMA user_version').get().user_version>2) throw Error('Unsupported database version');
+    if (db.prepare('PRAGMA user_version').get().user_version>3) throw Error('Unsupported database version');
     db.exec('BEGIN IMMEDIATE');
     try {
       migrate(db);
@@ -61,11 +96,28 @@ function openStore(file,{retention=RETENTION,now=Date.now}={}) {
       db.exec('COMMIT');
     } catch (err) {db.exec('ROLLBACK'); throw err;}
     const inboxId=db.prepare('SELECT uuid FROM inbox_identity WHERE singleton=1').get().uuid;
-    const insert=db.prepare('INSERT INTO notices(title,body,url,dedupe_key,created_at) VALUES(?,?,?,?,?) ON CONFLICT(dedupe_key) DO NOTHING');
+    // Earlier builds left a cancelled first delivery as `pending` without a due time; it will never post.
+    db.exec("UPDATE deliveries SET status='failed', error='read', updated_at=CAST(strftime('%s','now') AS INTEGER)*1000 WHERE status='pending' AND next_at IS NULL");
+    const insert=db.prepare('INSERT INTO notices(title,body,url,dedupe_key,created_at,level) VALUES(?,?,?,?,?,?) ON CONFLICT(dedupe_key) DO NOTHING');
     const previous=db.prepare('SELECT id FROM notices WHERE dedupe_key=?'), tombstone=db.prepare('SELECT id FROM dedupe_tombstones WHERE dedupe_key=?');
     const recent=db.prepare(`SELECT ${cols} FROM notices ORDER BY id DESC LIMIT 51`), older=db.prepare(`SELECT ${cols} FROM notices WHERE id<? ORDER BY id DESC LIMIT 51`);
     const count=db.prepare('SELECT count(*) AS n FROM notices WHERE read_at IS NULL'), total=db.prepare('SELECT count(*) AS n FROM notices'), newest=db.prepare(`SELECT ${cols} FROM notices WHERE read_at IS NULL ORDER BY id DESC LIMIT 1`);
     const mark=db.prepare('UPDATE notices SET read_at=? WHERE id=? AND read_at IS NULL'),markAll=db.prepare('UPDATE notices SET read_at=? WHERE read_at IS NULL');
+    const planDelivery=db.prepare(`INSERT INTO deliveries(notice_id,channel,status,attempts,next_at,scheduled_for,repeat_left,repeat_interval_ms,error,receipt,ack_token,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`);
+    const cancelRepeats=db.prepare(`UPDATE deliveries SET next_at=NULL, repeat_left=0, updated_at=? WHERE status IN ('sent','scheduled') AND repeat_left>0 AND (? IS NULL OR notice_id=?)`);
+    const byToken=db.prepare(`SELECT d.notice_id, n.read_at FROM deliveries d JOIN notices n ON n.id=d.notice_id WHERE d.channel='${CHANNEL}' AND d.ack_token=?`);
+    const phoneQueries=new Map();
+    const phoneOf = ids => {
+      if (!ids.length) return [];
+      let q=phoneQueries.get(ids.length);
+      if (!q) {q=db.prepare(`SELECT notice_id, status, error FROM deliveries WHERE channel='${CHANNEL}' AND notice_id IN (${ids.map(()=>'?').join(',')})`); phoneQueries.set(ids.length,q);}
+      return q.all(...ids);
+    };
+    const decorate = items => {
+      if (!items.length) return items;
+      const rows=new Map(phoneOf(items.map(x=>x.id)).map(r=>[r.notice_id,r]));
+      return items.map(({level,...n})=>({...n,level:LEVELS.includes(level)?level:'info',phone:rows.has(n.id)?{status:rows.get(n.id).status,error:rows.get(n.id).error}:null}));
+    };
     // Each victim set is expressed once and used for both the tombstone copy and the delete.
     const victims={
       aged:'read_at IS NOT NULL AND read_at<=?',
@@ -78,6 +130,7 @@ function openStore(file,{retention=RETENTION,now=Date.now}={}) {
     }]));
     const tombAged=db.prepare('DELETE FROM dedupe_tombstones WHERE purged_at<=?');
     const tombOverflow=db.prepare('DELETE FROM dedupe_tombstones WHERE dedupe_key IN (SELECT dedupe_key FROM dedupe_tombstones ORDER BY purged_at DESC, id DESC LIMIT -1 OFFSET ?)');
+    const orphanDrop=db.prepare('DELETE FROM deliveries WHERE notice_id NOT IN (SELECT id FROM notices)');
     function remove(steps) {
       const at=now(); let changed=0;
       db.exec('BEGIN IMMEDIATE');
@@ -87,22 +140,48 @@ function openStore(file,{retention=RETENTION,now=Date.now}={}) {
           if (param===undefined) {q.keep.run(at); changed+=Number(q.drop.run().changes);}
           else {q.keep.run(at,param); changed+=Number(q.drop.run(param).changes);}
         }
-        tombAged.run(at-retention.tombstoneMs); tombOverflow.run(retention.maxTombstones);
+        orphanDrop.run(); tombAged.run(at-retention.tombstoneMs); tombOverflow.run(retention.maxTombstones);
         db.exec('COMMIT');
       } catch (err) {db.exec('ROLLBACK'); throw err;}
       return {changed};
     }
-    return {db,send({title,body='',url=null,dedupeKey=null}) {
+    // Phone routing decided at commit time: unconfigured and demoted sends are
+    // recorded, not dropped, so the inbox can show why nothing rang.
+    function plan(id,{level,at,repeat}) {
+      if (level==='info') return;
+      const t=now(), channel=channels.find(c=>c.type==='ntfy');
+      if (!channel) return planDelivery.run(id,CHANNEL,'failed',0,null,null,0,null,'unconfigured',null,null,t);
+      if (policy.demote(level,new Date(t))!==level) return planDelivery.run(id,CHANNEL,'skipped',0,null,null,0,null,'quiet_hours',null,null,t);
+      const count=repeat?Number(repeat.split('x')[1]):0, interval=repeat?Number(repeat.split('x')[0])*1000:null;
+      planDelivery.run(id,CHANNEL,'pending',0,t, at?Date.parse(at):null, count, interval, null, null, ackBase?randomBytes(16).toString('base64url'):null, t);
+    }
+    return {db,send({title,body='',url=null,dedupeKey=null,level='info',at=null,repeat=null}) {
       // SQLite autocommit + FULL sync: run() finishes committing before ACK.
       if (dedupeKey!=null) {const gone=tombstone.get(dedupeKey); if (gone) return {status:'already_exists',id:gone.id};}
-      const result=insert.run(title,body,url,dedupeKey,now());
-      return result.changes ? {status:'created',id:result.lastInsertRowid} : {status:'already_exists',id:previous.get(dedupeKey).id};
+      const result=insert.run(title,body,url,dedupeKey,now(),level);
+      if (!result.changes) return {status:'already_exists',id:previous.get(dedupeKey).id};
+      const id=Number(result.lastInsertRowid); plan(id,{level,at,repeat});
+      return {status:'created',id};
     },list(before) {
       if (before!==undefined && before!==null) checkId(before);
-      const rows=before==null?recent.all():older.all(before), items=rows.slice(0,50);
+      const rows=before==null?recent.all():older.all(before), items=decorate(rows.slice(0,50)), latest=newest.get()??null;
       return {inboxId,items,nextBefore:rows.length>50?items.at(-1).id:null,unreadCount:count.get().n,totalCount:total.get().n,
-        retention:{readDays:Math.round(retention.readMs/DAY),maxItems:retention.maxItems},latestUnread:newest.get()??null};
-    },markRead(id){checkId(id);return {changed:mark.run(now(),id).changes};},markAllRead(){return {changed:markAll.run(now()).changes};},
+        retention:{readDays:Math.round(retention.readMs/DAY),maxItems:retention.maxItems},latestUnread:latest?decorate([latest])[0]:null};
+    },markRead(id){checkId(id);const changed=mark.run(now(),id).changes; if (changed) cancelRepeats.run(now(),id,id); return {changed};},
+    markAllRead(){const t=now(),changed=markAll.run(t).changes; if (changed) cancelRepeats.run(t,null,null); return {changed};},
+    // The phone's "acknowledged" button: one read, no session, then the repeats stop.
+    ack(token){if (typeof token!=='string' || !ACK_TOKEN.test(token)) return {changed:0}; const row=byToken.get(token); if (!row) return {changed:0}; const changed=row.read_at==null?mark.run(now(),row.notice_id).changes:0; cancelRepeats.run(now(),row.notice_id,row.notice_id); return {changed};},
+    due(t){return db.prepare(`SELECT d.notice_id AS id, d.channel, d.status, d.attempts, d.scheduled_for, d.repeat_left, d.repeat_interval_ms, d.ack_token, d.receipt,
+        n.title, n.body, n.url, n.level, n.read_at AS readAt FROM deliveries d JOIN notices n ON n.id=d.notice_id WHERE d.next_at IS NOT NULL AND d.next_at<=? ORDER BY d.next_at LIMIT 50`).all(t);},
+    nextDelivery(){return db.prepare('SELECT min(next_at) AS m FROM deliveries').get().m;},
+    deliveryDone(row,outcome,t) {
+      const done=db.prepare(`UPDATE deliveries SET status=?, attempts=attempts+1, next_at=?, repeat_left=?, error=?, receipt=?, updated_at=? WHERE notice_id=? AND channel=?`);
+      // Cancelled repeats were delivered once and stay `sent`; a first delivery cancelled because the
+      // owner read the notice first never rang, so it is reported rather than left waiting forever.
+      if (outcome.cancel) return db.prepare(`UPDATE deliveries SET status=CASE WHEN status='pending' THEN 'failed' ELSE status END, error=CASE WHEN status='pending' THEN 'read' ELSE error END, next_at=NULL, repeat_left=0, updated_at=? WHERE notice_id=? AND channel=?`).run(t,row.id,row.channel);
+      if (outcome.status==='pending') return done.run('pending',t+BACKOFF[Math.min(row.attempts,BACKOFF.length-1)],row.repeat_left,outcome.error,row.receipt,t,row.id,row.channel);
+      return done.run(outcome.status, outcome.nextAt??null, outcome.repeatLeft??row.repeat_left, outcome.error??null, outcome.receipt??row.receipt, t, row.id, row.channel);
+    },
     purge(){return remove([['aged',at=>at-retention.readMs],['overflow',retention.maxItems]]);},
     clearRead(){return remove([['read',undefined]]);}};
   } catch (err) {db.close(); throw err;}
@@ -122,12 +201,50 @@ async function removeDeadSocket(path) {
   unlinkSync(path);
 }
 
+// One ntfy publish as JSON to the server root: titles and button labels may be
+// any Unicode, which plain HTTP headers cannot carry. `priority` 5 is urgent,
+// `delay` hands the schedule to the server so the phone rings even while this
+// host is down, and `actions` gives the "acknowledged" button. Delivery never
+// touches the socket receipt.
+export async function postNtfy(channel,row,{fetcher=globalThis.fetch,now=Date.now,policy=makePolicy(),signal}={}) {
+  const t=now();
+  // A read notice stops repeating and cancels retries of an immediate send; a
+  // scheduled first delivery still goes out because reading early is not answering.
+  if (row.readAt!=null && row.status!=='pending') return {cancel:true};
+  if (row.readAt!=null && row.attempts>0 && row.scheduled_for==null) return {cancel:true};
+  const scheduled=row.status==='pending' && row.scheduled_for!=null && row.scheduled_for>t+15000;
+  const payload={topic:channel.topic,message:row.body||row.title,priority:row.level==='alarm'?5:3,tags:[row.level==='alarm'?'alarm_clock':'bell']};
+  if (row.body) payload.title=row.title;
+  if (row.url) payload.click=row.url; else if (channel.ackBase) payload.click=channel.ackBase;
+  // ntfy's http action POSTs unless told otherwise; the ack route is a plain GET link.
+  if (row.ack_token && channel.ackBase) payload.actions=[{action:'http',label:'知道了',url:`${channel.ackBase}/notifications/ack/${row.ack_token}`,method:'GET',clear:true}];
+  if (scheduled) {payload.delay=new Date(row.scheduled_for).toISOString(); payload.timezone=policy.timeZone;}
+  const headers={'Content-Type':'application/json'};
+  if (channel.token) headers.Authorization=`Bearer ${channel.token}`;
+  const timeout=AbortSignal.timeout(15000), combined=signal?AbortSignal.any([timeout,signal]):timeout;
+  const res=await fetcher(`${channel.server}/`,{method:'POST',headers,body:JSON.stringify(payload),signal:combined});
+  const text=await res.text().catch(()=>''); let receipt=null;
+  try {receipt=JSON.parse(text).id??null;} catch {}
+  if (res.ok) {
+    // `repeat` counts re-posts, not the first ring: a scheduled handoff has not rung yet
+    // (the server's own delivery at `at` is the first ring), and only a re-post spends the budget.
+    const repost=row.status!=='pending'||row.receipt!=null, repeatLeft=scheduled||!repost?row.repeat_left:Math.max(0,row.repeat_left-1);
+    return {status:scheduled?'scheduled':'sent',receipt,nextAt:repeatLeft>0?(scheduled?row.scheduled_for:t+row.repeat_interval_ms):null,repeatLeft};
+  }
+  const error=`HTTP ${res.status}: ${text.slice(0,200)}`;
+  return {status:res.status===429||res.status===408||res.status>=500?'pending':'failed',error};
+}
+
 export async function startHost(profileDir,options={}) {
-  const path=socketPath(profileDir), store=openStore(prepareFiles(profileDir,dirname(path)),options);
+  const path=socketPath(profileDir), policy=options.policy??makePolicy();
+  const channels=options.channels??[], ackBase=options.ackBase??channels.find(c=>c.type==='ntfy')?.ackBase??null;
+  const fetcher=options.fetch??globalThis.fetch, now=options.now??Date.now;
+  const store=openStore(prepareFiles(profileDir,dirname(path)),{...options,channels,policy,ackBase});
   const intervalMs=(options.retention??RETENTION).intervalMs;
   const clients=new Set(), waiters=new Set();
-  let closed=false, closing, revision=randomUUID();
-  const checkOpen=()=>{if(closed) throw Error('Notification service is closed');};
+  let closed=false, closing, revision=randomUUID(), timer=null, pumping=false, again=false;
+  const life=new AbortController();
+  const checkOpen=()=>{if (closed) throw Error('Notification service is closed');};
   function committed() {
     revision=randomUUID();
     for(const wake of waiters) wake();
@@ -144,8 +261,8 @@ export async function startHost(profileDir,options={}) {
     if(since===revision) {
       if(waiters.size>=64) throw Error('Too many active notification readers');
       await new Promise(resolve=>{
-        const wake=()=>{clearTimeout(timer); waiters.delete(wake); signal?.removeEventListener('abort',wake); resolve();};
-        const timer=setTimeout(wake,25000); timer.unref();
+        const wake=()=>{clearTimeout(timer2); waiters.delete(wake); signal?.removeEventListener('abort',wake); resolve();};
+        const timer2=setTimeout(wake,25000); timer2.unref();
         waiters.add(wake); signal?.addEventListener('abort',wake,{once:true});
       });
     }
@@ -157,6 +274,46 @@ export async function startHost(profileDir,options={}) {
     const result=fn(); // FULL synchronous autocommit completed.
     if(result.changed || result.status==='created') committed();
     return result;
+  }
+  // Deliveries run off the receipt path: the pump drains due rows one at a time,
+  // persists each outcome, then sleeps until the earliest next_at.
+  function schedule() {
+    clearTimeout(timer); timer=null;
+    if (closed) return;
+    const next=store.nextDelivery();
+    if (next==null) return;
+    timer=setTimeout(kick, Math.max(200, Math.min(next-now(), 2147480000))); timer.unref();
+  }
+  function kick() {
+    if (closed) return;
+    if (pumping) {again=true; return;}
+    pumping=true;
+    void (async()=>{
+      try {
+        let touched=false;
+        for (const row of store.due(now())) {
+          if (closed) break;
+          const channel=channels.find(c=>c.name===row.channel);
+          const outcome=channel ? await postNtfy(channel,row,{fetcher,now,policy,signal:life.signal}).catch(err=>({status:'pending',error:err.message})) : {status:'failed',error:'unconfigured'};
+          if (closed) break;
+          store.deliveryDone(row,outcome,now()); touched=true;
+        }
+        if (touched) committed();
+      } catch { /* the next kick or send retries */ }
+      finally { pumping=false; if (again) {again=false; kick();} else schedule(); }
+    })();
+  }
+  async function test(level='notify', signal) {
+    checkOpen(); if (!LEVELS.includes(level) || level==='info') throw TypeError('Invalid notification level');
+    const channel=channels.find(c=>c.type==='ntfy');
+    if (!channel) return {ok:false,error:'unconfigured',receipt:null};
+    const stamp=new Intl.DateTimeFormat('zh-CN',{timeZone:policy.timeZone,dateStyle:'short',timeStyle:'medium',hour12:false}).format(new Date(now()));
+    const row={id:null,channel:CHANNEL,status:'pending',attempts:0,scheduled_for:null,repeat_left:0,repeat_interval_ms:null,ack_token:null,receipt:null,
+      title:'DSH 手机推送测试',body:`这是一条 ${level==='alarm'?'闹钟（alarm）':'通知（notify）'}级别的测试推送，${stamp} 发出。`,url:null,level,readAt:null};
+    try {
+      const outcome=await postNtfy(channel,row,{fetcher,now,policy,signal:signal?AbortSignal.any([life.signal,signal]):life.signal});
+      return {ok:outcome.status==='sent'||outcome.status==='scheduled',error:outcome.error??null,receipt:outcome.receipt??null};
+    } catch (err) {return {ok:false,error:err.message,receipt:null};}
   }
   // Retention failures never block delivery or reads; the next pass retries.
   const tidy=()=>{try{if(!closed) mutate(()=>store.purge());}catch{}};
@@ -176,7 +333,10 @@ export async function startHost(profileDir,options={}) {
         if (newline!==buf.length-1) throw Error();
         request=parseRequest(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks,size))));
       } catch {return reply({status:'error',code:'invalid_input'});}
-      try {reply(mutate(()=>store.send(request)));} catch {return reply({status:'error',code:'unavailable'});}
+      let result;
+      try {result=mutate(()=>store.send(request));} catch {return reply({status:'error',code:'unavailable'});}
+      reply(result);
+      if (result.status==='created') kick(); // the phone leg never delays the receipt
       tidy();
     });
   });
@@ -190,17 +350,20 @@ export async function startHost(profileDir,options={}) {
     if (server.listening) await new Promise(resolve=>server.close(resolve));
     store.db.close(); throw err;
   }
-  tidy();
+  tidy(); kick();
   const sweeper=setInterval(tidy,intervalMs); sweeper.unref();
   return {
     list,
     markRead: id=>mutate(()=>store.markRead(id)),
     markAllRead: ()=>mutate(()=>store.markAllRead()),
+    ack: token=>mutate(()=>store.ack(token)),
     clearRead: ()=>mutate(()=>store.clearRead()),
     purge: ()=>mutate(()=>store.purge()),
+    test,
+    updateChannels(list) {channels.splice(0,channels.length,...list); kick();},
     close() {
-      if(closed) return closing;
-      closed=true; clearInterval(sweeper);
+      if (closed) return closing;
+      closed=true; life.abort(); clearInterval(sweeper); clearTimeout(timer);
       for(const wake of waiters) wake();
       for(const client of clients) client.destroy();
       closing=new Promise((resolve,reject)=>server.close(err=>err?reject(err):resolve()));

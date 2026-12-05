@@ -40,10 +40,24 @@ test('all flags produce one NDJSON request and sanitized structured receipts',as
   assert.equal(received.length,2);
 });
 test('rejects malformed arguments as exit 2, without connecting',async()=>{
-  for(const args of [[],['send'],['send','--title','  '],['send','--title'],['send','--title','x','--dedupe-key',''],['send','--title','x','--title','y'],['send','--title','x','--url','http://example.org'],['send','--title','x','--url','https://foo:pass@example.org'],['send','--title','a'.repeat(201)],['send','--title','x','--unknown'],['send','--title','x','--json=1']]) {
+  for(const args of [[],['send'],['send','--title','  '],['send','--title'],['send','--title','x','--dedupe-key',''],['send','--title','x','--title','y'],['send','--title','x','--url','http://example.org'],['send','--title','x','--url','https://foo:pass@example.org'],['send','--title','a'.repeat(201)],['send','--title','x','--unknown'],['send','--title','x','--json=1'],
+    ['send','--title','x','--level','loud'],['send','--title','x','--at','tomorrow'],['send','--title','x','--level','notify','--repeat','60x3'],['send','--title','x','--level','alarm','--repeat','5x3'],['send','--title','x','--repeat','60x99']]) {
     const r=await run(args);assert.equal(r.code,2,args.join(' '));assert.equal(r.out,'');
   }
   assert.equal((await run(['--help'])).code,0);
+});
+test('level, at and repeat travel on the wire; timing options infer the phone level',async t=>{
+  const {dir,received}=await fixture(t,s=>s.write('{"status":"created","id":3}\n'));
+  for(const args of [
+    ['send','--title','ring','--level=alarm','--at','2026-12-06T07:00:00+08:00','--repeat','60x3'],
+    ['send','--title','later','--at','2026-12-06T07:00:00+08:00'],
+    ['send','--title','again','--repeat','120x2'],
+    ['send','--title','quiet','--level','info','--at','2026-12-06T07:00:00+08:00'],
+  ]) { const r=await run(args,dir); assert.equal(r.code,0,r.err); }
+  assert.deepEqual(received[0],{v:1,op:'send',title:'ring',level:'alarm',at:'2026-12-06T07:00:00+08:00',repeat:'60x3'});
+  assert.deepEqual(received[1],{v:1,op:'send',title:'later',level:'notify',at:'2026-12-06T07:00:00+08:00'});
+  assert.deepEqual(received[2],{v:1,op:'send',title:'again',level:'alarm',repeat:'120x2'});
+  assert.deepEqual(received[3],{v:1,op:'send',title:'quiet',at:'2026-12-06T07:00:00+08:00'});
 });
 test('missing/wrong profile and absent listener are operational failures',async()=>{
   for(const path of ['', 'relative-profile','/nonexistent-dsh-profile']) assert.equal((await run(['send','--title','test'],path)).code,1);
