@@ -78,7 +78,7 @@ test('info stays in the inbox; notify posts with default priority; alarm posts u
   assert.equal(f.calls.length, 2);
   const [notice, alarm] = f.calls;
   const { actions, ...plain } = notice.body;
-  assert.equal(notice.url, 'https://ntfy.example/'); assert.deepEqual({ ...plain }, { topic: 'dsh-test', title: 'review', message: 'PR 42', priority: 3, tags: ['bell'], click: 'http://dsh.local:7891' });
+  assert.equal(notice.url, 'https://ntfy.example/'); assert.deepEqual({ ...plain }, { topic: 'dsh-test', title: 'review', message: 'PR 42', priority: 3, tags: ['bell'] }); // no click: tapping opens the app
   assert.equal(actions.length, 1); assert.deepEqual({ ...actions[0], url: '' }, { action: 'http', label: '知道了', url: '', method: 'GET', clear: true });
   assert.match(actions[0].url, /^http:\/\/dsh\.local:7891\/notifications\/ack\/[A-Za-z0-9_-]{22}$/);
   assert.equal(alarm.body.priority, 5); assert.deepEqual(alarm.body.tags, ['alarm_clock']); assert.equal(alarm.body.click, 'https://example.org/r/42');

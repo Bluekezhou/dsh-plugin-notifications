@@ -215,7 +215,8 @@ export async function postNtfy(channel,row,{fetcher=globalThis.fetch,now=Date.no
   const scheduled=row.status==='pending' && row.scheduled_for!=null && row.scheduled_for>t+15000;
   const payload={topic:channel.topic,message:row.body||row.title,priority:row.level==='alarm'?5:3,tags:[row.level==='alarm'?'alarm_clock':'bell']};
   if (row.body) payload.title=row.title;
-  if (row.url) payload.click=row.url; else if (channel.ackBase) payload.click=channel.ackBase;
+  // Only an explicit --url is opened on tap; otherwise the notification opens the app (which also stops an alarm).
+  if (row.url) payload.click=row.url;
   // ntfy's http action POSTs unless told otherwise; the ack route is a plain GET link.
   if (row.ack_token && channel.ackBase) payload.actions=[{action:'http',label:'知道了',url:`${channel.ackBase}/notifications/ack/${row.ack_token}`,method:'GET',clear:true}];
   if (scheduled) {payload.delay=new Date(row.scheduled_for).toISOString(); payload.timezone=policy.timeZone;}
