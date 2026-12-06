@@ -61,10 +61,13 @@ export async function apply(ctx, config = {}) {
   let origin = null;
   try {origin = ctx.get('webServer')?.getOrigin?.() ?? null;} catch {origin = null;}
   const ackBase = (normalizeServer(cfg.phoneAckBase) || origin || '').replace(/\/$/, '') || null;
-  const credentials = ctx.get('credentials');
+  // Resolved lazily: the credential store may register after this plugin applies, and a
+  // capture at apply time would leave the phone channel permanently "unconfigured".
+  const credentialsOf = () => ctx.get('credentials');
   let channels = [], topic = '', token = '';
   // `c` is the effective config: the applied row, or the row as a pending save will restart it.
   const load = async (c = cfg) => {
+    const credentials = credentialsOf();
     let payload = null;
     if (c.phoneEnabled && credentials?.readRecord) {
       const record = await credentials.readRecord(RECORD).catch(() => undefined);
@@ -85,12 +88,16 @@ export async function apply(ctx, config = {}) {
   host = await ready;
   // A topic saved later (or removed) takes effect without restarting the host.
   ctx.effect(() => {
-    if (!credentials || typeof ctx.on !== 'function') return () => {};
+    if (typeof ctx.on !== 'function') return () => {};
     const dispose = ctx.on('credentials/record-updated', key => {
       if (key !== RECORD) return;
       void load().then(() => host?.updateChannels(channels)).catch(() => {});
     });
     return () => dispose?.();
+  });
+  // A credential store that registers after this plugin applied must still load the topic.
+  if (typeof ctx.inject === 'function') ctx.inject(['credentials'], () => {
+    void load().then(() => host?.updateChannels(channels)).catch(() => {});
   });
   // The phone's "知道了" button lands here without a session: the token is the authority.
   // A handler, not a resource: ntfy's http action POSTs unless the action says GET, and both must work.
@@ -126,6 +133,7 @@ export async function apply(ctx, config = {}) {
     const tokenIn = Reflect.has(patch, 'token') ? patch.token : undefined;
     if (topicIn !== undefined && (typeof topicIn !== 'string' || (topicIn !== '' && !TOPIC.test(topicIn)))) throw invalid('topic must be 1-64 characters of [-_A-Za-z0-9].');
     if (tokenIn !== undefined && (typeof tokenIn !== 'string' || tokenIn.length > 512 || /[\r\n]/.test(tokenIn))) throw invalid('token is too long or malformed.');
+    const credentials = credentialsOf();
     if ((topicIn !== undefined || tokenIn !== undefined) && !credentials) throw new RemoteError('notifications/unavailable', 'This profile has no credential store.', {});
     // Secrets first: a topic change alone must not restart the host; config edits do.
     if (topicIn === '') await credentials.deleteRecord(RECORD);
