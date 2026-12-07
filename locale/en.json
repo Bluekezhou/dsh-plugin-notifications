@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "DSH Notification Center",
-    "description": "Receive notifications for this profile and push them to your phone by level. Use the bell at the top right of a conversation to browse history, show unread only, and mark messages as read across browsers. notify levels reach the phone; alarm levels ring like an alarm clock, can be scheduled and repeat until acknowledged. Unread messages are waiting when you reopen DSH. Read notifications are kept 7 days by default (configurable), with at most 1000 kept in total."
+    "description": "Receive notifications for this profile and push them to your phone by level. Use the bell at the top right of a conversation to browse history, show unread only by default (switchable to all; the choice is remembered), and mark messages as read across browsers. notify levels reach the phone; alarm levels ring like an alarm clock, can be scheduled and repeat until acknowledged. Unread messages are waiting when you reopen DSH. Read notifications are kept 7 days by default (configurable), with at most 1000 kept in total."
   }
 }

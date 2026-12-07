@@ -11,7 +11,7 @@ window.__ModuleLoader__.load({
     Object.assign(copy.en,{clear:'Clear read',clearConfirm:'Delete all read notifications? This cannot be undone.',cleared:'Read notifications cleared.',nothing:'No read notifications to clear.',policy:'Read notifications are kept for {days} days, up to {max} in total; the oldest are removed automatically.'});
     Object.assign(copy.zh,{unknown:'未读数待同步',saved:'已标为已读。',savedAll:'已全部标为已读。',unchanged:'已是已读状态。',saving:'正在保存…',cache:'正在显示上次同步的通知。'});
     Object.assign(copy.en,{unknown:'Unread count unavailable',saved:'Marked as read.',savedAll:'All marked as read.',unchanged:'Already marked as read.',saving:'Saving…',cache:'Showing previously synced notifications.'});
-    // "Unread only" view of the inbox; the page comes filtered from the host.
+    // "Unread only" view of the inbox, the default; the page comes filtered from the host.
     Object.assign(copy.zh,{filterLabel:'显示范围',filterAll:'全部',filterUnread:'仅未读',emptyUnread:'没有未读通知'});
     Object.assign(copy.en,{filterLabel:'Show',filterAll:'All',filterUnread:'Unread only',emptyUnread:'No unread notifications'});
     // Read-notice retention, alongside the phone settings in the same section.
@@ -44,10 +44,17 @@ window.__ModuleLoader__.load({
         tx.oncomplete=()=>resolve(claimed); tx.onabort=()=>reject(tx.error);
       }); } finally { db.close(); }
     }
+    // The "unread only / all" choice outlives the page: Web Storage on this origin keeps
+    // the last pick, so a reload (or another tab) opens on the same view. Only an explicit
+    // "all" ever leaves the unread default; missing, cleared or unreadable storage, and
+    // unknown values, all fall back to unread only.
+    const scopeKey = 'dsh-notifications/unread-only', wantsAll = v => v === '0';
+    const remembered = store => { try { return !wantsAll(store?.getItem(scopeKey)); } catch { return true; } };
     function inbox(rpc, win) {
       const listeners = new Set();
       const state = { getSnapshot: () => s, subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); } };
-      let s = { open: false, count: null, total: null, retention: null, feedback: null, banner: null, rows: [], next: null, previous: false, unreadOnly: false, status: 'loading', paging: false, marking: false, failed: false };
+      let store = null; try { store = win.localStorage || null; } catch { /* Storage blocked: the choice lasts for this page only. */ }
+      let s = { open: false, count: null, total: null, retention: null, feedback: null, banner: null, rows: [], next: null, previous: false, unreadOnly: remembered(store), status: 'loading', paging: false, marking: false, failed: false };
       let rev, home, bannerTimer, stack = [], target = [], watch, page, action, timer, backoff = 800, disposed = false;
       const publish = patch => { if (!disposed) { s = { ...s, ...patch }; for (const fn of listeners) fn(); } };
       async function call(method, args, signal) {
@@ -124,10 +131,13 @@ window.__ModuleLoader__.load({
       // previous revision would only describe the other scope's home page.
       function filter(only) {
         if (disposed || s.unreadOnly === !!only) return;
+        try { store?.setItem(scopeKey, only ? '1' : '0'); } catch { /* Storage full or blocked: keep the choice for this page only. */ }
         publish({ unreadOnly: !!only, rows: [], next: null, previous: false, paging: false, failed: false, status: 'loading' });
         home = rev = undefined; target = stack = []; restart();
       }
-      win.addEventListener('offline', offline); win.addEventListener('online', restart); win.addEventListener('pageshow', restart); win.document.addEventListener('visibilitychange', visible); restart();
+      // Another tab changed the remembered scope, or cleared it: follow along.
+      function follow(e) { if (e.key === scopeKey || e.key === null) filter(e.newValue !== '0'); }
+      win.addEventListener('storage', follow); win.addEventListener('offline', offline); win.addEventListener('online', restart); win.addEventListener('pageshow', restart); win.document.addEventListener('visibilitychange', visible); restart();
       return { state, restart, mark, clear, filter, open() { publish({ open: true, failed: false, feedback:null }); }, viewBanner(b) {
           // Use the clicked card, not a potentially newer banner. An exclusive cursor
           // positions the selected record first, even when it lies outside page one.
@@ -137,7 +147,7 @@ window.__ModuleLoader__.load({
         }, close() { publish({ open: false }); void navigate([]); },
         dismiss,
         older() { if (!s.paging && s.next) return navigate([...stack, s.next]); }, newer() { if (!s.paging) return navigate(stack.slice(0,-1)); },
-        dispose() { disposed = true; watch?.abort(); page?.abort(); action?.abort(); win.clearTimeout(timer); win.clearTimeout(bannerTimer); listeners.clear(); win.removeEventListener('offline', offline); win.removeEventListener('online', restart); win.removeEventListener('pageshow', restart); win.document.removeEventListener('visibilitychange', visible); },
+        dispose() { disposed = true; watch?.abort(); page?.abort(); action?.abort(); win.clearTimeout(timer); win.clearTimeout(bannerTimer); listeners.clear(); win.removeEventListener('storage', follow); win.removeEventListener('offline', offline); win.removeEventListener('online', restart); win.removeEventListener('pageshow', restart); win.document.removeEventListener('visibilitychange', visible); },
       };
     }
     const css = `
