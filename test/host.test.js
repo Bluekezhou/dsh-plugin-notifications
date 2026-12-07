@@ -9,7 +9,7 @@ import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
-import { startHost, RETENTION } from '../host.mjs';
+import { startHost, RETENTION, DAY, DEFAULT_READ_DAYS } from '../host.mjs';
 import { makeRequest, MAX_FRAME, socketPath } from '../wire.mjs';
 
 async function temp(t) {
@@ -128,7 +128,7 @@ test('actual Typert Remote markers, fail-closed principal checks on all methods,
   await mkdir(join(pkgDir,'node_modules','@deepseek-ai'),{recursive:true});
   for(const pkg of peers) await symlink(peersDir[pkg],join(pkgDir,'node_modules',pkg),'dir');
   for(const name of ['index.js','host.mjs','wire.mjs','package.json']) await copyFile(new URL('../'+name,import.meta.url),join(pkgDir,name));
-  const {apply}=await import(pathToFileURL(join(pkgDir,'index.js')));
+  const {apply,Config}=await import(pathToFileURL(join(pkgDir,'index.js')));
   const {remoteMethods}=createRequire(join(pkgDir,'index.js'))(peers[0]);
   let service, stored={}; const disposers=[]; const records=new Map(), routes=[];
   const ctx={profileContext:{dir},reflect:{provide(name,value){assert.equal(name,'notifications');service=value;}},effect(fn){disposers.push(fn());},
@@ -138,30 +138,38 @@ test('actual Typert Remote markers, fail-closed principal checks on all methods,
       if(name==='webServer') return {getOrigin:()=> 'http://127.0.0.1:7891', register(route){routes.push(route);return ()=>{};}};
     }, fiber:{entry:'row'}, on(){return ()=>{};}};
   const old=process.env.DSH_PROFILE_DIR; delete process.env.DSH_PROFILE_DIR;
-  try {await apply(ctx,{phoneEnabled:true});} finally {if(old!==undefined) process.env.DSH_PROFILE_DIR=old;}
+  try {await apply(ctx,{phoneEnabled:true,readRetentionDays:3});} finally {if(old!==undefined) process.env.DSH_PROFILE_DIR=old;}
   t.after(async()=>{for(const d of disposers.reverse()) await d?.();});
   const methods=['list','markRead','markAllRead','clearRead','test','phoneConfig','savePhone'];
   assert.deepEqual(remoteMethods(service).map(x=>x.method),methods);
   await send(dir,{title:'secured'});
   for(const peer of [undefined,{principal:{kind:'guest'}}]) {
     ctx.invocation=peer && {peer};
-    for(const [method,args] of [['list',[{}]],['markRead',[1]],['markAllRead',[]],['clearRead',[]],['test',[{level:'alarm'}]],['phoneConfig',[]],['savePhone',[{enabled:false}]]])
+    for(const [method,args] of [['list',[{}]],['markRead',[1]],['markAllRead',[]],['clearRead',[]],['test',[{level:'alarm'}]],['phoneConfig',[]],['savePhone',[{enabled:false}]],['savePhone',[{readDays:30}]]])
       await assert.rejects(service[method](...args),{code:'remote-access/denied'});
   }
   ctx.invocation={peer:{principal:{kind:'owner'}}};
   assert.equal((await service.list({})).unreadCount,1);
+  // The applied retention row reaches the host; the schema defaults to seven days and bounds the range.
+  assert.deepEqual((await service.list({})).retention,{readDays:3,maxItems:1000});
+  assert.equal(Config({}).readRetentionDays,DEFAULT_READ_DAYS); assert.equal(RETENTION.readMs,7*DAY);
+  for (const value of [0,366,2.5,'7',true]) assert.throws(()=>Config({readRetentionDays:value}),TypeError);
   assert.deepEqual(await service.markRead(1),{changed:1}); assert.deepEqual(await service.markAllRead(),{changed:0});
   // Phone settings: masked secrets only, validated writes, and the token-only ack route.
-  assert.deepEqual(await service.phoneConfig(),{enabled:true,server:'https://ntfy.sh',timeZone:'Asia/Shanghai',quietStart:'',quietEnd:'',ackBase:'http://127.0.0.1:7891',configured:false,topicMasked:'',tokenSet:false,quiet:false});
+  assert.deepEqual(await service.phoneConfig(),{readDays:3,enabled:true,server:'https://ntfy.sh',timeZone:'Asia/Shanghai',quietStart:'',quietEnd:'',ackBase:'http://127.0.0.1:7891',configured:false,topicMasked:'',tokenSet:false,quiet:false});
   assert.deepEqual(await service.test({level:'alarm'}),{ok:false,error:'unconfigured',receipt:null});
   await assert.rejects(service.test('nope'),{name:'TypeError'});
   await assert.rejects(service.savePhone({bogus:1}),{code:'notifications/input-invalid'});
   await assert.rejects(service.savePhone({topic:'has spaces'}),{code:'notifications/input-invalid'});
   await assert.rejects(service.savePhone({quietStart:'25:00'}),{code:'notifications/input-invalid'});
+  for (const readDays of [0,366,2.5,'7',null,true]) await assert.rejects(service.savePhone({readDays}),{code:'notifications/input-invalid'});
   const saved=await service.savePhone({enabled:true,topic:'dsh-abcdefgh1234',token:'tkn',quietStart:'23:00',quietEnd:'07:00'});
   assert.equal(saved.configured,true); assert.equal(saved.topicMasked,'dsh-…1234'); assert.equal(saved.tokenSet,true); assert.equal(saved.quiet,true);
   assert.deepEqual(records.get('dsh-plugin-notifications/phone'),{kind:'grant',payload:{topic:'dsh-abcdefgh1234',token:'tkn'}});
   assert.deepEqual(stored,{phoneEnabled:true,phoneQuietStart:'23:00',phoneQuietEnd:'07:00'});
+  // Retention is an ordinary config field: validated, saved through the editor, and echoed by the view.
+  const kept=await service.savePhone({readDays:14});
+  assert.equal(kept.readDays,14); assert.equal(stored.readRetentionDays,14); assert.deepEqual(Object.keys(stored).sort(),['phoneEnabled','phoneQuietEnd','phoneQuietStart','readRetentionDays']);
   assert.equal(routes.length,1); assert.equal(routes[0].kind,'prefix'); assert.equal(routes[0].path,'/notifications/ack'); assert.equal(typeof routes[0].handler,'function');
   const answer = async (method) => { let body; const req={url:`/notifications/ack/${method==='POST'?'':'not-a-'}token`,method,resume(){}}, res={status:0,headers:{},writeHead(s,h){this.status=s;Object.assign(this.headers,h);},end(b){body=b;}}; await routes[0].handler(req,res); return {status:res.status,headers:res.headers,body}; };
   for (const method of ['GET','POST']) { const r=await answer(method); assert.equal(r.status,200); assert.equal(r.headers['cache-control'],'no-store'); assert.match(r.body,/已经处理过/); }
@@ -198,6 +206,39 @@ test('clearRead removes only read notices and keeps paging cursors valid',async 
   assert.deepEqual((await host.list({before:4})).items.map(x=>x.id),[3,1]);
   assert.deepEqual(await send(dir,{title:'x',dedupeKey:'c4'}),{status:'already_exists',id:4});
   assert.deepEqual(await send(dir,{title:'5'}),{status:'created',id:5});
+});
+
+test('default retention keeps read notices for seven days',async t=>{
+  const dir=await temp(t); let clock=1_000_000;
+  const host=await listen(t,dir,{now:()=>clock});
+  await send(dir,{title:'kept',dedupeKey:'k'});
+  host.markRead(1); clock+=7*DAY-1; assert.deepEqual(host.purge(),{changed:0});
+  assert.deepEqual((await host.list()).retention,{readDays:7,maxItems:1000});
+  clock+=1; assert.deepEqual(host.purge(),{changed:1}); assert.equal((await host.list()).totalCount,0);
+  assert.equal(DEFAULT_READ_DAYS,7); assert.equal(RETENTION.readMs,7*DAY);
+});
+
+test('unread-only pages skip read notices while counts and the banner candidate stay profile-wide',async t=>{
+  const dir=await temp(t), host=await listen(t,dir);
+  for(let i=1;i<=60;i++) await send(dir,{title:String(i)});
+  for(const id of [60,59,40,3,1]) host.markRead(id);
+  const expected=[...Array(60).keys()].map(i=>60-i).filter(id=>![60,59,40,3,1].includes(id)); // 55 unread, newest first
+  const all=await host.list(), only=await host.list({unread:true});
+  assert.equal(all.unreadOnly,false); assert.equal(all.items.length,50); assert.equal(all.items[0].id,60);
+  assert.equal(only.unreadOnly,true); assert.deepEqual(only.items.map(x=>x.id),expected.slice(0,50)); assert.ok(only.items.every(x=>x.readAt==null));
+  assert.equal(only.nextBefore,expected[49]); assert.equal(only.unreadCount,55); assert.equal(only.totalCount,60); assert.equal(only.latestUnread.id,expected[0]);
+  const rest=await host.list({unread:true,before:only.nextBefore});
+  assert.deepEqual(rest.items.map(x=>x.id),expected.slice(50)); assert.equal(rest.nextBefore,null);
+  // The same cursor without the scope still pages through every notice, read or not; false is the default.
+  assert.deepEqual((await host.list({before:only.nextBefore})).items.map(x=>x.id),[7,6,5,4,3,2,1]);
+  assert.deepEqual(await host.list({unread:false}),await host.list());
+  // The long poll honours the scope: reading the newest unread notice moves it out of the page.
+  const {revision}=only, woke=host.list({since:revision,unread:true});
+  assert.deepEqual(host.markRead(expected[0]),{changed:1}); const after=await woke;
+  assert.equal(after.unreadOnly,true); assert.deepEqual(after.items.map(x=>x.id),expected.slice(1,51)); assert.equal(after.unreadCount,54); assert.equal(after.totalCount,60);
+  for (const query of [{unread:1},{unread:'true'},{unread:null},{unread:true,before:0},{unread:false,since:42}]) await assert.rejects(host.list(query));
+  host.markAllRead(); const empty=await host.list({unread:true});
+  assert.deepEqual(empty.items,[]); assert.equal(empty.nextBefore,null); assert.equal(empty.unreadCount,0); assert.equal(empty.latestUnread,null); assert.equal(empty.totalCount,60);
 });
 
 test('v1 inbox migrates in place keeping rows, read state, identity and dedupe',async t=>{

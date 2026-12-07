@@ -22,11 +22,13 @@ function prepareFiles(profileDir,dir) {
   const fd=openSync(file,constants.O_CREAT|constants.O_NOFOLLOW|constants.O_RDWR,0o600); closeSync(fd); return file;
 }
 
-const DAY=86400000;
+export const DAY=86400000;
+// Days a notice stays after being read. The plugin config may override it (1-365).
+export const DEFAULT_READ_DAYS=7;
 // Read notices are purged after readMs; the inbox never holds more than maxItems
 // (oldest read first, then oldest unread). Purged dedupe keys stay as tombstones
 // so a retried send is still answered `already_exists` instead of re-alerting.
-export const RETENTION=Object.freeze({readMs:30*DAY,maxItems:1000,tombstoneMs:180*DAY,maxTombstones:10000,intervalMs:3600000});
+export const RETENTION=Object.freeze({readMs:DEFAULT_READ_DAYS*DAY,maxItems:1000,tombstoneMs:180*DAY,maxTombstones:10000,intervalMs:3600000});
 const SCHEMA=`CREATE TABLE notices(
       id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, body TEXT NOT NULL, url TEXT,
       dedupe_key TEXT UNIQUE, created_at INTEGER NOT NULL, read_at INTEGER
@@ -101,6 +103,8 @@ function openStore(file,{retention=RETENTION,now=Date.now,channels=[],policy=mak
     const insert=db.prepare('INSERT INTO notices(title,body,url,dedupe_key,created_at,level) VALUES(?,?,?,?,?,?) ON CONFLICT(dedupe_key) DO NOTHING');
     const previous=db.prepare('SELECT id FROM notices WHERE dedupe_key=?'), tombstone=db.prepare('SELECT id FROM dedupe_tombstones WHERE dedupe_key=?');
     const recent=db.prepare(`SELECT ${cols} FROM notices ORDER BY id DESC LIMIT 51`), older=db.prepare(`SELECT ${cols} FROM notices WHERE id<? ORDER BY id DESC LIMIT 51`);
+    // The "unread only" view pages through the same unread index the badge counts.
+    const recentUnread=db.prepare(`SELECT ${cols} FROM notices WHERE read_at IS NULL ORDER BY id DESC LIMIT 51`), olderUnread=db.prepare(`SELECT ${cols} FROM notices WHERE read_at IS NULL AND id<? ORDER BY id DESC LIMIT 51`);
     const count=db.prepare('SELECT count(*) AS n FROM notices WHERE read_at IS NULL'), total=db.prepare('SELECT count(*) AS n FROM notices'), newest=db.prepare(`SELECT ${cols} FROM notices WHERE read_at IS NULL ORDER BY id DESC LIMIT 1`);
     const mark=db.prepare('UPDATE notices SET read_at=? WHERE id=? AND read_at IS NULL'),markAll=db.prepare('UPDATE notices SET read_at=? WHERE read_at IS NULL');
     const planDelivery=db.prepare(`INSERT INTO deliveries(notice_id,channel,status,attempts,next_at,scheduled_for,repeat_left,repeat_interval_ms,error,receipt,ack_token,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`);
@@ -162,10 +166,12 @@ function openStore(file,{retention=RETENTION,now=Date.now,channels=[],policy=mak
       if (!result.changes) return {status:'already_exists',id:previous.get(dedupeKey).id};
       const id=Number(result.lastInsertRowid); plan(id,{level,at,repeat});
       return {status:'created',id};
-    },list(before) {
+    },list(before,unread=false) {
       if (before!==undefined && before!==null) checkId(before);
-      const rows=before==null?recent.all():older.all(before), items=decorate(rows.slice(0,50)), latest=newest.get()??null;
-      return {inboxId,items,nextBefore:rows.length>50?items.at(-1).id:null,unreadCount:count.get().n,totalCount:total.get().n,
+      // Only the page is filtered; the counts and the banner candidate stay profile-wide.
+      const open=unread?recentUnread:recent, paged=unread?olderUnread:older;
+      const rows=before==null?open.all():paged.all(before), items=decorate(rows.slice(0,50)), latest=newest.get()??null;
+      return {inboxId,items,unreadOnly:unread,nextBefore:rows.length>50?items.at(-1).id:null,unreadCount:count.get().n,totalCount:total.get().n,
         retention:{readDays:Math.round(retention.readMs/DAY),maxItems:retention.maxItems},latestUnread:latest?decorate([latest])[0]:null};
     },markRead(id){checkId(id);const changed=mark.run(now(),id).changes; if (changed) cancelRepeats.run(now(),id,id); return {changed};},
     markAllRead(){const t=now(),changed=markAll.run(t).changes; if (changed) cancelRepeats.run(t,null,null); return {changed};},
@@ -254,10 +260,11 @@ export async function startHost(profileDir,options={}) {
   async function list(query={}, signal) {
     checkOpen();
     if (!query || typeof query!=='object' || Array.isArray(query) ||
-        Object.keys(query).some(k=>k!=='before' && k!=='since')) throw TypeError('Invalid notification query');
-    const {before,since}=query;
+        Object.keys(query).some(k=>k!=='before' && k!=='since' && k!=='unread')) throw TypeError('Invalid notification query');
+    const {before,since,unread}=query;
     if(before!==undefined) checkId(before);
     if(since!==undefined && (typeof since!=='string' || since.length>128 || before!==undefined)) throw TypeError('Invalid notification revision');
+    if(unread!==undefined && typeof unread!=='boolean') throw TypeError('Invalid notification filter');
     signal?.throwIfAborted();
     if(since===revision) {
       if(waiters.size>=64) throw Error('Too many active notification readers');
@@ -268,7 +275,7 @@ export async function startHost(profileDir,options={}) {
       });
     }
     signal?.throwIfAborted(); checkOpen();
-    return {...store.list(before),revision};
+    return {...store.list(before,unread===true),revision};
   }
   function mutate(fn) {
     checkOpen();

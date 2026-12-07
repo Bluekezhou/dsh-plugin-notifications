@@ -11,6 +11,12 @@ window.__ModuleLoader__.load({
     Object.assign(copy.en,{clear:'Clear read',clearConfirm:'Delete all read notifications? This cannot be undone.',cleared:'Read notifications cleared.',nothing:'No read notifications to clear.',policy:'Read notifications are kept for {days} days, up to {max} in total; the oldest are removed automatically.'});
     Object.assign(copy.zh,{unknown:'未读数待同步',saved:'已标为已读。',savedAll:'已全部标为已读。',unchanged:'已是已读状态。',saving:'正在保存…',cache:'正在显示上次同步的通知。'});
     Object.assign(copy.en,{unknown:'Unread count unavailable',saved:'Marked as read.',savedAll:'All marked as read.',unchanged:'Already marked as read.',saving:'Saving…',cache:'Showing previously synced notifications.'});
+    // "Unread only" view of the inbox; the page comes filtered from the host.
+    Object.assign(copy.zh,{filterLabel:'显示范围',filterAll:'全部',filterUnread:'仅未读',emptyUnread:'没有未读通知'});
+    Object.assign(copy.en,{filterLabel:'Show',filterAll:'All',filterUnread:'Unread only',emptyUnread:'No unread notifications'});
+    // Read-notice retention, alongside the phone settings in the same section.
+    Object.assign(copy.zh,{readDays:'已读通知保留天数',readDaysHint:'标为已读后保留这么多天，到期自动删除；可填 1–365，默认 7。'});
+    Object.assign(copy.en,{readDays:'Days to keep read notices',readDaysHint:'Read notices are kept this many days, then deleted automatically. 1–365, default 7.'});
     // Levels and the phone leg of each notification.
     Object.assign(copy.zh,{levelInfo:'仅收件箱',levelNotify:'手机通知',levelAlarm:'闹钟',phoneSent:'已推送手机',phonePending:'等待推送手机…',phoneScheduled:'已定时推送手机',phoneFailed:'手机推送失败',phoneSkipped:'免打扰时段，未推送手机',phoneUnconfigured:'未配置手机推送',phoneReadFirst:'推送前已在网页端读过，未推送手机'});
     Object.assign(copy.en,{levelInfo:'Inbox only',levelNotify:'Phone notice',levelAlarm:'Alarm',phoneSent:'Pushed to phone',phonePending:'Waiting to push to phone…',phoneScheduled:'Scheduled for the phone',phoneFailed:'Phone push failed',phoneSkipped:'Quiet hours: not pushed',phoneUnconfigured:'Phone push not configured',phoneReadFirst:'Read on the web before the push; not pushed'});
@@ -41,7 +47,7 @@ window.__ModuleLoader__.load({
     function inbox(rpc, win) {
       const listeners = new Set();
       const state = { getSnapshot: () => s, subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); } };
-      let s = { open: false, count: null, total: null, retention: null, feedback: null, banner: null, rows: [], next: null, previous: false, status: 'loading', paging: false, marking: false, failed: false };
+      let s = { open: false, count: null, total: null, retention: null, feedback: null, banner: null, rows: [], next: null, previous: false, unreadOnly: false, status: 'loading', paging: false, marking: false, failed: false };
       let rev, home, bannerTimer, stack = [], target = [], watch, page, action, timer, backoff = 800, disposed = false;
       const publish = patch => { if (!disposed) { s = { ...s, ...patch }; for (const fn of listeners) fn(); } };
       async function call(method, args, signal) {
@@ -50,13 +56,15 @@ window.__ModuleLoader__.load({
         return r.value;
       }
       const list = (query, signal) => call('list', { query }, signal);
+      // Every page request carries the view's scope so paging and the home page agree.
+      const scope = () => s.unreadOnly ? { unread: true } : {};
       const showPage = (p, path) => { stack = path; publish({ rows: p.items, next: p.nextBefore, previous: path.length > 0, paging: false }); };
       async function navigate(path) {
         target = path; page?.abort(); const request = page = new AbortController();
         if (!path.length) { if (home) showPage(home, []); return; }
         publish({ paging: true, failed: false });
         try {
-          const result = await list({ before: path.at(-1) }, request.signal);
+          const result = await list({ before: path.at(-1), ...scope() }, request.signal);
           if (!request.signal.aborted) showPage(result, path);
         } catch { if (!request.signal.aborted) { target = stack; publish({ paging: false, failed: true }); } }
       }
@@ -73,7 +81,7 @@ window.__ModuleLoader__.load({
         try {
           let cursor;
           while (!request.signal.aborted) {
-            const p = await list(cursor === undefined ? {} : { since: cursor }, request.signal);
+            const p = await list(cursor === undefined ? scope() : { since: cursor, ...scope() }, request.signal);
             if (request.signal.aborted) return;
             if (typeof p.revision !== 'string' || !p.revision) throw Error('revision');
             const changed = rev !== p.revision, previousTop=home?.items[0]?.id ?? 0;
@@ -112,8 +120,15 @@ window.__ModuleLoader__.load({
         finally { if (!req.signal.aborted) publish({ marking: false }); }
       }
       function offline() { watch?.abort(); win.clearTimeout(timer); publish({status:'offline', count:null, banner:null}); }
+      // Switching the view drops the cached pages and pulls a fresh baseline: the
+      // previous revision would only describe the other scope's home page.
+      function filter(only) {
+        if (disposed || s.unreadOnly === !!only) return;
+        publish({ unreadOnly: !!only, rows: [], next: null, previous: false, paging: false, failed: false, status: 'loading' });
+        home = rev = undefined; target = stack = []; restart();
+      }
       win.addEventListener('offline', offline); win.addEventListener('online', restart); win.addEventListener('pageshow', restart); win.document.addEventListener('visibilitychange', visible); restart();
-      return { state, restart, mark, clear, open() { publish({ open: true, failed: false, feedback:null }); }, viewBanner(b) {
+      return { state, restart, mark, clear, filter, open() { publish({ open: true, failed: false, feedback:null }); }, viewBanner(b) {
           // Use the clicked card, not a potentially newer banner. An exclusive cursor
           // positions the selected record first, even when it lies outside page one.
           dismiss(); publish({open:true, failed:false,feedback:null});
@@ -141,13 +156,28 @@ window.__ModuleLoader__.load({
       .dsh-n-bell,.dsh-n button,.dsh-n a{touch-action:manipulation}.dsh-n-dialog{scroll-padding-block-start:72px}.dsh-n :focus-visible,.dsh-n-bell:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}
       .dsh-n-tag{display:inline-block;padding:0 6px;border-radius:6px;font-size:11px;line-height:18px;border:1px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-secondary)}.dsh-n-tag-alarm{color:var(--dsw-alias-brand-primary);border-color:currentColor}
       .dsh-n-phone-failed{color:var(--dsw-alias-label-primary)}
-      .dsh-n-settings{max-width:40rem;overflow-wrap:anywhere;font:inherit;color:var(--dsw-alias-label-primary)}.dsh-n-settings h2{font:var(--dsw-font-base-strong-16,600 16px/1.5 sans-serif);margin:0 0 8px}.dsh-n-settings p{color:var(--dsw-alias-label-secondary);margin:0 0 12px}
-      .dsh-n-settings label{display:grid;grid-template-columns:minmax(9rem,14rem) 1fr;align-items:center;gap:8px;margin:8px 0}.dsh-n-settings input[type=text],.dsh-n-settings input[type=password]{font:inherit;padding:6px 8px;min-width:0;color:inherit;background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l2);border-radius:6px}
+      .dsh-n-seg{display:inline-flex;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;overflow:hidden}
+      .dsh-n-seg button{border-radius:0;padding:4px 10px;min-height:28px;font-size:13px;color:var(--dsw-alias-label-secondary)}
+      .dsh-n-seg button+button{border-left:1px solid var(--dsw-alias-border-l2)} .dsh-n-seg button:hover{color:var(--dsw-alias-label-primary)}
+      .dsh-n-seg .dsh-n-seg-on,.dsh-n-seg .dsh-n-seg-on:hover{background:color-mix(in srgb,var(--dsw-alias-brand-primary) 14%,transparent);color:var(--dsw-alias-brand-primary);font-weight:600}
+      /* Settings typography follows the native settings pages: body 14/22, section title 16/24,
+         field labels 13/500, hints 12/18 in label-tertiary; every size comes from the theme's
+         --dsw-font-* tokens so the user's font family and the palette apply here too. */
+      .dsh-n-settings{max-width:40rem;overflow-wrap:anywhere;font:var(--dsw-font-s-14);color:var(--dsw-alias-label-primary)}
+      .dsh-n-settings h2{font:var(--dsw-font-base-strong-16);margin:0 0 8px}
+      .dsh-n-settings p{font:var(--dsw-font-xs-13);color:var(--dsw-alias-label-tertiary);margin:0 0 12px}.dsh-n-settings p[role]{font:var(--dsw-font-s-14);color:var(--dsw-alias-label-primary)}.dsh-n-settings p[role=alert]{color:var(--dsw-alias-state-error-primary)}
+      .dsh-n-settings small{font:var(--dsw-font-xxs-12);color:var(--dsw-alias-label-tertiary)}
+      .dsh-n-settings label{display:grid;grid-template-columns:minmax(9rem,14rem) 1fr;align-items:center;gap:8px;margin:8px 0;font:var(--dsw-font-xs-strong-13)}.dsh-n-settings .dsh-n-settings-row>span{font:var(--dsw-font-xs-strong-13)}.dsh-n-settings input[type=text],.dsh-n-settings input[type=password],.dsh-n-settings input[type=number]{font:var(--dsw-font-xs-13);padding:6px 8px;min-width:0;color:inherit;background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l2);border-radius:6px}
+      .dsh-n-settings input[type=number]{width:6rem}
       .dsh-n-settings .dsh-n-settings-check{display:flex;align-items:center;gap:8px;margin:8px 0}.dsh-n-settings .dsh-n-settings-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}.dsh-n-settings .dsh-n-settings-row input{width:6rem}
       .dsh-n-settings button{font:inherit;color:inherit;border:1px solid var(--dsw-alias-border-l2);border-radius:6px;background:var(--dsw-alias-bg-layer-1);padding:6px 12px;min-height:34px;cursor:pointer}.dsh-n-settings button:disabled{opacity:.55;cursor:default}
-      @media(any-pointer:coarse){.dsh-n-bell,.dsh-n button,.dsh-n a{box-sizing:border-box;min-width:44px;min-height:44px}.dsh-n a{display:inline-flex;align-items:center}}
+      @media(any-pointer:coarse){.dsh-n-bell,.dsh-n button,.dsh-n a{box-sizing:border-box;min-width:44px;min-height:44px}.dsh-n a{display:inline-flex;align-items:center}.dsh-n-settings input[type=text],.dsh-n-settings input[type=password],.dsh-n-settings input[type=number]{font-size:16px}}
     `;
     const btn = (text, fn, opts = {}) => h('button', { type:'button', onClick:fn, ...opts }, text);
+    // A two-state segmented control: exactly one option is pressed at any time.
+    const seg = (t, api, s) => h('span', { className:'dsh-n-seg', role:'group', 'aria-label':t('filterLabel') },
+      btn(t('filterAll'), () => api.filter(false), { 'aria-pressed':!s.unreadOnly, className:s.unreadOnly ? undefined : 'dsh-n-seg-on' }),
+      btn(t('filterUnread'), () => api.filter(true), { 'aria-pressed':s.unreadOnly, className:s.unreadOnly ? 'dsh-n-seg-on' : undefined }));
     function Bell({ t, useInbox, api }) {
       const count = useInbox(s => s.count); const label = `${t('center')} · ${count == null ? t('unknown') : `${t('unread')} ${count}`}`;
       return h('button', { id:'dsh-notices-trigger', type:'button', className:'dsh-n-bell', onClick:api.open, title:label, 'aria-label':label, 'aria-haspopup':'dialog' },
@@ -165,10 +195,10 @@ window.__ModuleLoader__.load({
       });
       return h('dialog',{ref,className:'dsh-n dsh-n-dialog','aria-labelledby':'dsh-n-title',onCancel:e=>{e.preventDefault();api.close();}},
         h('header',null,h('h2',{id:'dsh-n-title'},t('center')),btn(t('close'),api.close,{autoFocus:true})),
-        h('div',{className:'dsh-n-tools dsh-n-msg'},h('span',null,s.count==null?t('unknown'):`${t('unread')} · ${s.count}`),h('span',{className:'dsh-n-tools'},btn(t('all'),()=>api.mark(),{disabled:!s.count||s.marking}),btn(t('clear'),()=>api.clear(t('clearConfirm')),{disabled:s.status!=='ready'||s.marking||s.total==null||s.total<=(s.count??0)}))),
+        h('div',{className:'dsh-n-tools dsh-n-msg'},h('span',null,s.count==null?t('unknown'):`${t('unread')} · ${s.count}`),seg(t,api,s),h('span',{className:'dsh-n-tools'},btn(t('all'),()=>api.mark(),{disabled:!s.count||s.marking}),btn(t('clear'),()=>api.clear(t('clearConfirm')),{disabled:s.status!=='ready'||s.marking||s.total==null||s.total<=(s.count??0)}))),
         h('div',{role:'status','aria-live':'polite'},(s.marking||s.feedback) && h('p',{className:'dsh-n-msg'},t(s.marking?'saving':s.feedback))),
         s.status==='offline' && h('div',{className:'dsh-n-msg',role:'status'},t('offline'),' ',s.rows.length>0 && t('cache'),' ',btn(t('retry'),api.restart)), s.failed && h('div',{className:'dsh-n-msg',role:'alert'},t('failed')),
-        !rows.length && s.status!=='offline' && h('div',{className:'dsh-n-msg',role:'status'},t(s.status==='loading'?'loading':'empty')),
+        !rows.length && s.status!=='offline' && h('div',{className:'dsh-n-msg',role:'status'},t(s.status==='loading'?'loading':s.unreadOnly?'emptyUnread':'empty')),
         rows, (s.previous || s.next) && h('footer',null,btn(t('newer'),api.newer,{disabled:s.paging||!s.previous}),btn(t('older'),api.older,{disabled:s.paging||!s.next})),
         s.retention && h('p',{className:'dsh-n-msg'},h('small',null,t('policy').replace('{days}',s.retention.readDays).replace('{max}',s.retention.maxItems))));
     }
@@ -192,11 +222,11 @@ window.__ModuleLoader__.load({
         try { const r = await rpc.call('/api', 'notifications/phoneConfig', { args: {} }, ctl.signal); if (!r.ok) throw Error(r.error?.code || 'rpc'); if (!ctl.signal.aborted) setConfig(r.value); }
         catch (err) { if (!ctl.signal.aborted) setMessage({ kind: 'error', key: 'failed' }); }
       })(); return () => ctl.abort(); }, [rpc]);
-      useEffect(() => { if (config) setForm({ enabled: config.enabled, server: config.server, topic: '', token: '', quietStart: config.quietStart, quietEnd: config.quietEnd, timeZone: config.timeZone, ackBase: config.ackBase ?? '' }); }, [config]);
+      useEffect(() => { if (config) setForm({ readDays: config.readDays, enabled: config.enabled, server: config.server, topic: '', token: '', quietStart: config.quietStart, quietEnd: config.quietEnd, timeZone: config.timeZone, ackBase: config.ackBase ?? '' }); }, [config]);
       if (!form) return h('section', { className: 'dsh-n-settings', id: settings }, h('style', null, css), h('h2', null, t('settingsTitle')), h('p', { role: 'status' }, t(message?.key ?? 'loading')));
       const field = (key, label, props = {}) => h('label', null, h('span', null, t(label)), h('input', { type: props.type ?? 'text', value: form[key], disabled: busy, autoComplete: 'off', spellCheck: false, ...props, onChange: e => setForm({ ...form, [key]: e.target.value }) }));
       const save = () => run(async signal => {
-        const patch = { enabled: form.enabled, server: form.server, timeZone: form.timeZone, quietStart: form.quietStart, quietEnd: form.quietEnd, ackBase: form.ackBase };
+        const patch = { readDays: Number(form.readDays), enabled: form.enabled, server: form.server, timeZone: form.timeZone, quietStart: form.quietStart, quietEnd: form.quietEnd, ackBase: form.ackBase };
         if (form.topic !== '' || config.topicMasked === '') patch.topic = form.topic;
         if (form.token !== '') patch.token = form.token;
         const r = await rpc.call('/api', 'notifications/savePhone', { args: { patch } }, signal);
@@ -212,6 +242,7 @@ window.__ModuleLoader__.load({
       return h('section', { className: 'dsh-n-settings', id: settings }, h('style', null, css), h('h2', null, t('settingsTitle')), h('p', null, t('settingsIntro')),
         config && !config.configured && h('p', { role: 'status' }, t('unconfigured')),
         message && h('p', { role: message.kind === 'error' ? 'alert' : 'status' }, message.text ?? t(message.key)),
+        field('readDays', 'readDays', { type: 'number', min: 1, max: 365, step: 1 }), h('p', null, h('small', null, t('readDaysHint'))),
         h('div', { className: 'dsh-n-settings-check' }, h('input', { id: settings + '-enabled', type: 'checkbox', checked: form.enabled, disabled: busy, onChange: e => setForm({ ...form, enabled: e.target.checked }) }), h('label', { htmlFor: settings + '-enabled' }, t('enabled'))),
         field('server', 'server', { placeholder: 'https://ntfy.sh' }),
         field('topic', 'topic', { type: 'password', placeholder: 'dsh-…', autoComplete: 'new-password' }),

@@ -91,3 +91,43 @@ test('clear read asks for confirmation, then refreshes from the host',async t=>{
  answer=true;const run=f.api.clear('sure?');assert.equal(f.calls[2].method,'notifications/clearRead');assert.deepEqual(f.calls[2].args,{});
  f.calls[2].ok({changed:1});await run;assert.equal(f.state().feedback,'cleared');assert.ok(f.calls[1].signal.aborted);assert.deepEqual(f.calls[3].args,{query:{}});
 });
+test('unread-only view pulls a filtered baseline, pages inside the scope and keeps profile-wide counts',async t=>{
+  const {api,state,calls}=fixture(t), read={...item(9),readAt:5};
+  calls[0].ok({...snapshot('a',[item(11),read,item(10)],2),totalCount:3});await flush();
+  assert.equal(state().unreadOnly,false);assert.equal(state().rows.length,3);
+  void api.filter(true);assert.equal(state().unreadOnly,true);assert.equal(state().status,'loading');assert.equal(state().rows.length,0);assert.ok(calls[1].signal.aborted);
+  assert.deepEqual(calls[2].args,{query:{unread:true}});
+  void api.filter(true);assert.equal(calls.length,3); // same scope: nothing to refetch
+  calls[2].ok({...snapshot('b',[item(11),item(10)],2,10),totalCount:3,unreadOnly:true});await flush();
+  assert.equal(state().status,'ready');assert.deepEqual(state().rows.map(n=>n.id),[11,10]);assert.equal(state().count,2);assert.equal(state().total,3);assert.equal(state().next,10);
+  assert.deepEqual(calls[3].args,{query:{since:'b',unread:true}});
+  void api.older();assert.deepEqual(calls[4].args,{query:{before:10,unread:true}});
+  calls[4].ok(snapshot('b',[read],2,null));await flush();assert.equal(state().previous,true);assert.equal(state().rows[0].readAt,5);
+  api.newer();assert.deepEqual(state().rows.map(n=>n.id),[11,10]);assert.equal(calls.length,5); // home page is reused, no request
+  const mark=api.mark(11);assert.deepEqual(calls[5].args,{id:11});calls[5].ok({changed:1});await mark;
+  assert.ok(calls[3].signal.aborted);assert.deepEqual(calls[6].args,{query:{unread:true}}); // a read restarts on a fresh baseline, inside the scope
+  calls[6].ok(snapshot('c',[{...item(11),readAt:7},item(10)],1,10));await flush();assert.equal(state().count,1);assert.equal(state().rows[0].readAt,7);
+  assert.deepEqual(calls[7].args,{query:{since:'c',unread:true}});
+  void api.filter(false);assert.equal(state().unreadOnly,false);assert.equal(state().status,'loading');assert.ok(calls[7].signal.aborted);assert.deepEqual(calls[8].args,{query:{}});
+  calls[8].ok(snapshot('c',[{...item(11),readAt:7},read,item(10)],1,10));await flush();assert.equal(state().rows.length,3);
+  assert.deepEqual(calls[9].args,{query:{since:'c'}});
+  assert.ok(calls.every(c=>c.method==='notifications/list'||c.method==='notifications/markRead'));
+});
+test('view opens the clicked alert inside the unread scope without a read command',async t=>{
+  const {api,state,calls}=fixture(t);calls[0].ok(snapshot('a',[]));await flush();void api.filter(true);
+  calls[2].ok(snapshot('b',[item(12),item(11)]));await flush();assert.deepEqual(calls[3].args,{query:{since:'b',unread:true}});
+  void api.viewBanner(item(11));assert.equal(state().open,true);assert.deepEqual(calls[4].args,{query:{before:12,unread:true}});
+  calls[4].ok(snapshot('b',[item(11)]));await flush();assert.deepEqual(state().rows.map(n=>n.id),[11]);assert.equal(state().previous,true);
+  assert.ok(calls.every(c=>c.method==='notifications/list'));
+});
+test('settings typography follows the native settings pages through the --dsw-font-* tokens',()=>{
+  assert.match(source,/\.dsh-n-settings\{[^}]*font:var\(--dsw-font-s-14\)/);
+  assert.match(source,/\.dsh-n-settings h2\{[^}]*font:var\(--dsw-font-base-strong-16\)/);
+  assert.match(source,/\.dsh-n-settings label\{[^}]*font:var\(--dsw-font-xs-strong-13\)/);
+  assert.match(source,/\.dsh-n-settings input\[type=text\][^}]*\{font:var\(--dsw-font-xs-13\)/);
+  assert.match(source,/\.dsh-n-settings p\[role\]\{font:var\(--dsw-font-s-14\)/);
+  assert.match(source,/\.dsh-n-settings p\[role=alert\]\{color:var\(--dsw-alias-state-error-primary\)\}/);
+  assert.match(source,/\.dsh-n-settings small\{font:var\(--dsw-font-xxs-12\)/);
+  assert.match(source,/any-pointer:coarse\)\{[\s\S]*?\.dsh-n-settings input\[type=text\][^}]*font-size:16px\}/);
+  assert.doesNotMatch(source,/sans-serif|monospace/);
+});

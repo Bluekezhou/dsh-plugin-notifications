@@ -1,7 +1,7 @@
 import z from '@deepseek-ai/schemastery';
 import {credentialKey} from '@deepseek-ai/dsh-credentials';
 import {Remote, RemoteError, TypertRemoteService} from '@deepseek-ai/dsh-typert-protocol';
-import {CHANNEL, makePolicy, startHost} from './host.mjs';
+import {CHANNEL, DAY, DEFAULT_READ_DAYS, makePolicy, RETENTION, startHost} from './host.mjs';
 import {LEVELS, normalizeServer} from './wire.mjs';
 
 export const inject = ['typertGateway', 'profileContext'];
@@ -10,7 +10,10 @@ const HHMM = /^(?:(?:[01]\d|2[0-3]):[0-5]\d)?$/;
 // the credentials record below, never in the row's config or a Remote answer.
 const RECORD = credentialKey('dsh-plugin-notifications', 'phone');
 const TOPIC = /^[-_A-Za-z0-9]{1,64}$/;
+// Read notices are kept this many days; the settings page may move it within this range.
+export const READ_DAYS={min:1,max:365};
 export const Config = z.object({
+  readRetentionDays:z.natural().min(READ_DAYS.min).max(READ_DAYS.max).default(DEFAULT_READ_DAYS).description('已读通知保留天数（1-365）/ Days to keep read notices (1-365)'),
   phoneEnabled:z.boolean().default(false).description('启用手机推送 / Enable phone push'),
   phoneServer:z.string().default('https://ntfy.sh').description('ntfy 服务器地址 / ntfy server base URL'),
   phoneTimeZone:z.string().default('Asia/Shanghai').description('免打扰时段使用的时区 / IANA zone for quiet hours'),
@@ -18,7 +21,7 @@ export const Config = z.object({
   phoneQuietEnd:z.string().pattern(HHMM).default('').description('免打扰结束 HH:mm / Quiet hours end HH:mm'),
   phoneAckBase:z.string().default('').description('「知道了」回调基地址，留空用 DSH 原生地址 / Ack callback base URL, empty uses the native origin'),
 });
-const FIELDS = {enabled:'phoneEnabled', server:'phoneServer', timeZone:'phoneTimeZone', quietStart:'phoneQuietStart', quietEnd:'phoneQuietEnd', ackBase:'phoneAckBase'};
+const FIELDS = {readDays:'readRetentionDays', enabled:'phoneEnabled', server:'phoneServer', timeZone:'phoneTimeZone', quietStart:'phoneQuietStart', quietEnd:'phoneQuietEnd', ackBase:'phoneAckBase'};
 const mask = topic => typeof topic==='string' && topic.length>8 ? `${topic.slice(0,4)}…${topic.slice(-4)}` : topic ? '••••' : '';
 
 class Notifications extends TypertRemoteService {
@@ -45,6 +48,7 @@ class Notifications extends TypertRemoteService {
   async clearRead() { return this.owner('clearRead').clearRead(); }
   // Sends one transient push; quiet hours do not apply because the owner asked for it.
   async test(input = {}, signal) { return this.owner('test').test(typeof input === 'string' ? input : input?.level ?? 'notify', signal); }
+  // These two carry the whole settings section (inbox retention and the phone channel).
   async phoneConfig() {
     this.owner('phoneConfig');
     return this.cfg.view();
@@ -58,6 +62,8 @@ class Notifications extends TypertRemoteService {
 export async function apply(ctx, config = {}) {
   const cfg = Config(config);
   const policy = makePolicy({timeZone:cfg.phoneTimeZone, quietStart:cfg.phoneQuietStart, quietEnd:cfg.phoneQuietEnd});
+  // Changing the retention restarts the plugin, so the host reads the applied row once.
+  const retention = Object.freeze({...RETENTION, readMs:cfg.readRetentionDays*DAY});
   let origin = null;
   try {origin = ctx.get('webServer')?.getOrigin?.() ?? null;} catch {origin = null;}
   const ackBase = (normalizeServer(cfg.phoneAckBase) || origin || '').replace(/\/$/, '') || null;
@@ -82,7 +88,7 @@ export async function apply(ctx, config = {}) {
   await load();
   let ready, host;
   ctx.effect(() => {
-    ready = startHost(ctx.profileContext.dir, {channels, policy, ackBase});
+    ready = startHost(ctx.profileContext.dir, {channels, policy, ackBase, retention});
     return async () => (await ready.catch(() => null))?.close();
   });
   host = await ready;
@@ -112,7 +118,7 @@ export async function apply(ctx, config = {}) {
       res.end(req.method === 'HEAD' ? undefined : head + `<p>${changed.changed ? '已标记为已读，重复提醒已停止。' : '这条通知已经处理过了。'}</p></body></html>`);
     }}));
   }
-  const view = (c = cfg) => ({enabled:!!c.phoneEnabled, server:c.phoneServer, timeZone:c.phoneTimeZone, quietStart:c.phoneQuietStart, quietEnd:c.phoneQuietEnd,
+  const view = (c = cfg) => ({readDays:c.readRetentionDays, enabled:!!c.phoneEnabled, server:c.phoneServer, timeZone:c.phoneTimeZone, quietStart:c.phoneQuietStart, quietEnd:c.phoneQuietEnd,
     ackBase, configured:channels.length>0, topicMasked:mask(topic), tokenSet:!!token, quiet:makePolicy({timeZone:c.phoneTimeZone, quietStart:c.phoneQuietStart, quietEnd:c.phoneQuietEnd}).quiet});
   const save = async patch => {
     if (!patch || typeof patch !== 'object' || Array.isArray(patch) || Object.keys(patch).some(k => !Reflect.has(FIELDS, k) && !['topic','token'].includes(k))) {
@@ -122,7 +128,8 @@ export async function apply(ctx, config = {}) {
     for (const [key, field] of Object.entries(FIELDS)) {
       if (!Reflect.has(patch, key)) continue;
       let value = patch[key];
-      if (key === 'enabled') { if (typeof value !== 'boolean') throw invalid('enabled must be a boolean.'); }
+      if (key === 'readDays') { if (typeof value !== 'number' || !Number.isInteger(value) || value<READ_DAYS.min || value>READ_DAYS.max) throw invalid(`readDays must be an integer from ${READ_DAYS.min} to ${READ_DAYS.max}.`); }
+      else if (key === 'enabled') { if (typeof value !== 'boolean') throw invalid('enabled must be a boolean.'); }
       else if (key === 'server') { value = normalizeServer(value); if (!value) throw invalid('server must be an http(s) origin.'); }
       else if (key === 'timeZone') { if (typeof value !== 'string' || !value || value.length > 64) throw invalid('timeZone must be an IANA zone.'); }
       else if (key === 'quietStart' || key === 'quietEnd') { if (typeof value !== 'string' || !HHMM.test(value)) throw invalid('quiet hours must be HH:mm.'); }
