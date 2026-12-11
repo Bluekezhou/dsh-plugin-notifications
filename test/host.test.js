@@ -168,11 +168,13 @@ test('actual Typert Remote markers, fail-closed principal checks on all methods,
   assert.deepEqual(records.get('dsh-plugin-notifications/phone'),{kind:'grant',payload:{topic:'dsh-abcdefgh1234',token:'tkn'}});
   assert.deepEqual(stored,{phoneEnabled:true,phoneQuietStart:'23:00',phoneQuietEnd:'07:00'});
   // Retention is an ordinary config field: validated, saved through the editor, and echoed by the view.
+  assert.equal(Object.hasOwn(Config({}),'previewMinutes'),false);
+  await assert.rejects(service.savePhone({previewMinutes:15}),{code:'notifications/input-invalid'});
   const kept=await service.savePhone({readDays:14});
   assert.equal(kept.readDays,14); assert.equal(stored.readRetentionDays,14); assert.deepEqual(Object.keys(stored).sort(),['phoneEnabled','phoneQuietEnd','phoneQuietStart','readRetentionDays']);
   assert.equal(routes.length,1); assert.equal(routes[0].kind,'prefix'); assert.equal(routes[0].path,'/notifications/ack'); assert.equal(typeof routes[0].handler,'function');
   const answer = async (method) => { let body; const req={url:`/notifications/ack/${method==='POST'?'':'not-a-'}token`,method,resume(){}}, res={status:0,headers:{},writeHead(s,h){this.status=s;Object.assign(this.headers,h);},end(b){body=b;}}; await routes[0].handler(req,res); return {status:res.status,headers:res.headers,body}; };
-  for (const method of ['GET','POST']) { const r=await answer(method); assert.equal(r.status,200); assert.equal(r.headers['cache-control'],'no-store'); assert.match(r.body,/已经处理过/); }
+  for (const method of ['GET','POST']) { const r=await answer(method); assert.equal(r.status,200); assert.equal(r.headers['cache-control'],'no-store'); assert.match(r.body,/通知未更改/); }
   assert.equal((await answer('HEAD')).body, undefined);
   await disposers[0](); await assert.rejects(lstat(socketPath(dir)),{code:'ENOENT'});
 });
@@ -254,7 +256,100 @@ test('v1 inbox migrates in place keeping rows, read state, identity and dedupe',
   assert.equal(page.inboxId,'00000000-0000-4000-8000-000000000000'); assert.deepEqual(page.items.map(x=>[x.id,!!x.readAt]),[[7,true],[1,false]]);
   assert.deepEqual(await send(dir,{title:'x',dedupeKey:'m1'}),{status:'already_exists',id:1});
   host.clearRead(); const fresh=await send(dir,{title:'n'}); assert.equal(fresh.status,'created'); assert.ok(fresh.id>7);
-  const db=new DatabaseSync(dbPath(dir)); t.after(()=>db.close()); assert.equal(db.prepare('PRAGMA user_version').get().user_version,3);
+  const db=new DatabaseSync(dbPath(dir)); t.after(()=>db.close()); assert.equal(db.prepare('PRAGMA user_version').get().user_version,5);
   assert.deepEqual({...db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='deliveries'`).get()},{name:'deliveries'});
   assert.equal(db.prepare('SELECT level FROM notices WHERE id=1').get().level,'info');
+});
+
+
+test('a scheduled inbox-only notice wakes existing readers at preview and due, without a write',async t=>{
+  const dir=await temp(t); let clock=1_000_000;
+  t.mock.timers.enable({apis:['setTimeout']});
+  const host=await listen(t,dir,{now:()=>clock});
+  const due=clock+15*60000+1000;
+  const {id}=await send(dir,{title:'later',at:new Date(due).toISOString()});
+  let page=await host.list(); assert.equal(page.totalCount,0); assert.deepEqual(page.items,[]);
+  assert.equal(page.latestUnread,null); assert.deepEqual(host.markRead(id),{changed:0});
+  const next=host.list({since:page.revision,unread:true});
+  // Jump the test wall clock to the first boundary; tick only its scheduled callback.
+  clock+=1000; t.mock.timers.tick(1000);
+  const preview=await next; assert.notEqual(preview.revision,page.revision);
+  assert.deepEqual(preview.items.map(x=>[x.id,x.preview,x.scheduledAt]),[[id,true,due]]);
+  assert.deepEqual([preview.unreadCount,preview.readCount,preview.totalCount,preview.latestUnread],[0,0,1,null]);
+  assert.deepEqual(host.markRead(id),{changed:0}); assert.deepEqual(host.markAllRead(),{changed:0});
+  await send(dir,{title:'newer id'}); page=await host.list(); assert.equal(page.latestUnread.id,id+1);
+  // Subscribe less than a poll timeout before due, leaving the due timer armed.
+  clock=due-10000; t.mock.timers.tick(15*60000-10000);
+  const ringing=host.list({since:page.revision}); clock=due; t.mock.timers.tick(10000);
+  page=await ringing; assert.equal(page.latestUnread.id,id); assert.equal(page.latestUnread.preview,false); assert.equal(page.unreadCount,2);
+  assert.deepEqual(host.markRead(id),{changed:1});
+});
+
+test('restart and zero preview keep the original schedule without a phone channel',async t=>{
+  const dir=await temp(t); let clock=1_000_000; const due=clock+600000;
+  const first=await listen(t,dir,{now:()=>clock});
+  const msg={title:'unconfigured alarm',at:new Date(due).toISOString(),level:'alarm',dedupeKey:'once',previewMinutes:0};
+  await send(dir,msg); assert.deepEqual((await first.list()).items,[]); await first.close();
+  const next=await listen(t,dir,{now:()=>clock}); clock=due-1;
+  assert.deepEqual(await send(dir,{...msg,previewMinutes:20}),{status:'already_exists',id:1}); assert.deepEqual((await next.list()).items,[]);
+  clock++; const page=await next.list(); assert.equal(page.latestUnread.preview,false); assert.equal(page.items[0].scheduledAt,due);
+  assert.equal(page.latestUnread.phone.error,'unconfigured');
+});
+
+test('v3 migration recovers stored phone schedules and preserves existing reads and identity',async t=>{
+  const dir=await temp(t), t0=1_000_000, due=t0+60*60000;
+  const host=await listen(t,dir,{now:()=>t0}); const {inboxId}=await host.list();
+  await send(dir,{title:'old reminder',level:'alarm',dedupeKey:'old'});
+  await send(dir,{title:'ordinary'}); host.markRead(2);
+  await send(dir,{title:'already acknowledged',level:'alarm'}); host.markRead(3); await host.close();
+  const old=new DatabaseSync(dbPath(dir));
+  old.exec(`ALTER TABLE notices DROP COLUMN preview_minutes; DROP INDEX notice_schedule; ALTER TABLE notices DROP COLUMN scheduled_at;
+    UPDATE deliveries SET scheduled_for=${due}; PRAGMA user_version=3;`); old.close();
+  let clock=t0; const migrated=await listen(t,dir,{now:()=>clock});
+  let page=await migrated.list(); assert.equal(page.inboxId,inboxId); assert.equal(page.readCount,1);
+  assert.deepEqual(page.items.map(x=>[x.title,x.readAt]),[['ordinary',t0]]);
+  assert.deepEqual(await send(dir,{title:'no duplicate',dedupeKey:'old'}),{id:1,status:'already_exists'});
+  clock=due-15*60000-1; assert.equal((await migrated.list()).totalCount,1);
+  clock++; page=await migrated.list(); assert.equal(page.totalCount,3);
+  assert.deepEqual(page.items.filter(x=>x.readAt!=null).map(x=>[x.id,x.preview]),[[3,false],[2,false]]);
+  clock=due; page=await migrated.list(); assert.deepEqual([page.latestUnread.id,page.latestUnread.scheduledAt],[1,due]);
+});
+
+test('a long-planned reminder leads the preview page even with over 50 newer IDs',async t=>{
+  const dir=await temp(t); let clock=1_000_000; const due=clock+60*60000;
+  const host=await listen(t,dir,{now:()=>clock});
+  await send(dir,{title:'long-planned',at:new Date(due).toISOString()});
+  clock++; for(let i=0;i<55;i++) await send(dir,{title:String(i)});
+  clock=due-60000; const first=await host.list({unread:true});
+  assert.deepEqual([first.items[0].id,first.items[0].preview],[1,true]);
+  assert.equal(first.items.length,50); assert.equal(new Set(first.items.map(x=>x.id)).size,50);
+  host.markRead(first.items.at(-1).id); host.clearRead();
+  assert.deepEqual((await host.list({unread:true,before:first.nextBefore})).items.map(x=>x.id),[7,6,5,4,3,2]);
+  clock=due; const page=await host.list(); assert.equal(page.items[0].id,1); assert.equal(page.latestUnread.id,1);
+});
+
+test('v4 migration gives scheduled inbox-only notices exactly fifteen minutes of preview',async t=>{
+  const dir=await temp(t); let clock=1_000_000; const due=clock+20*60000;
+  const first=await listen(t,dir,{now:()=>clock});
+  await send(dir,{title:'legacy',at:new Date(due).toISOString()}); await first.close();
+  const old=new DatabaseSync(dbPath(dir));
+  old.exec('ALTER TABLE notices DROP COLUMN preview_minutes; PRAGMA user_version=4;'); old.close();
+  const host=await listen(t,dir,{now:()=>clock});
+  clock=due-15*60000-1; assert.deepEqual((await host.list()).items,[]);
+  clock++; const page=await host.list(); assert.deepEqual(page.items.map(x=>[x.title,x.preview]),[['legacy',true]]);
+  assert.equal(page.unreadCount,0); assert.equal(page.latestUnread,null);
+});
+
+test('the next boundary can belong to a later notice with a longer preview',async t=>{
+  const dir=await temp(t); let clock=1_000_000;
+  t.mock.timers.enable({apis:['setTimeout']});
+  const host=await listen(t,dir,{now:()=>clock});
+  const short=await send(dir,{title:'sooner, no preview',at:new Date(clock+2000).toISOString(),previewMinutes:0});
+  const long=await send(dir,{title:'later, long preview',at:new Date(clock+10080*60000+1000).toISOString(),previewMinutes:10080});
+  let page=await host.list(); assert.deepEqual(page.items,[]);
+  const advance=async()=>{const waiting=host.list({since:page.revision}); clock+=1000; t.mock.timers.tick(1000); return waiting;};
+  page=await advance(); assert.deepEqual(page.items.map(x=>[x.id,x.preview]),[[long.id,true]]);
+  assert.equal(page.unreadCount,0); assert.equal(page.latestUnread,null);
+  page=await advance(); assert.deepEqual(page.items.map(x=>[x.id,x.preview]),[[long.id,true],[short.id,false]]);
+  assert.equal(page.unreadCount,1); assert.equal(page.latestUnread.id,short.id);
 });

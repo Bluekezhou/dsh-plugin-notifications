@@ -20,7 +20,7 @@ function text(s,max,body=false) {
 }
 export function makeRequest(input) {
   const invalid = () => {throw Error('Invalid notification');};
-  if (!input || typeof input !== 'object' || Array.isArray(input) || !own(input,'title') || Object.keys(input).some(k=>!['title','body','url','dedupeKey','level','at','repeat'].includes(k))) invalid();
+  if (!input || typeof input !== 'object' || Array.isArray(input) || !own(input,'title') || Object.keys(input).some(k=>!['title','body','url','dedupeKey','level','at','repeat','previewMinutes'].includes(k))) invalid();
   const out = {v:1,op:'send',title:input.title};
   if (!text(out.title,200) || !out.title.trim()) invalid();
   if (own(input,'body')) { if (!text(input.body,4096,true)) invalid(); out.body=input.body; }
@@ -31,10 +31,14 @@ export function makeRequest(input) {
   }
   if (own(input,'dedupeKey')) { if (!text(input.dedupeKey,256) || !input.dedupeKey.trim()) invalid(); out.dedupeKey=input.dedupeKey; }
   if (own(input,'level')) { if (!LEVELS.includes(input.level)) invalid(); if (input.level!=='info') out.level=input.level; }
-  // Absolute ISO-8601 with an explicit offset; the phone channel schedules it server-side.
+  // Absolute ISO-8601 with an explicit offset; all levels share an inbox schedule, independent of phone routing.
   if (own(input,'at')) {
     if (typeof input.at!=='string' || !ISO_AT.test(input.at) || !Number.isFinite(Date.parse(input.at))) invalid();
     out.at=input.at;
+  }
+  if (own(input,'previewMinutes')) {
+    if (!own(out,'at') || !Number.isInteger(input.previewMinutes) || input.previewMinutes<0 || input.previewMinutes>10080) invalid();
+    out.previewMinutes=input.previewMinutes;
   }
   // `<interval-seconds>x<count>`: re-post an alarm until it is read or acknowledged.
   if (own(input,'repeat')) {

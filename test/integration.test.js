@@ -10,6 +10,33 @@ import {startHost} from '../host.mjs';
 
 const exec = promisify(execFile);
 const cli = fileURLToPath(new URL('../bin/dsh-notify.js', import.meta.url));
+
+test('CLI scheduled notice survives restart and previews without phone push configured', async () => {
+  const base = await realpath(tmpdir()), profile = await mkdtemp(join(base, 'dsh-inbox-window-'));
+  const at = Date.now() + 3600000;
+  let clock = at - 3600000, host;
+  try {
+    host = await startHost(profile, {now: () => clock});
+    const {stdout} = await exec(process.execPath, [cli,'send','--title','Meeting','--preview-minutes','30','--at',new Date(at).toISOString(),'--json'], {env:{...process.env, DSH_PROFILE_DIR:profile}, timeout:5000});
+    const {id} = JSON.parse(stdout);
+    assert.deepEqual((await host.list()).items, []);
+    await host.close(); host = undefined;
+    clock = at - 30 * 60000;
+    host = await startHost(profile, {now: () => clock});
+    const preview = await host.list({unread:true});
+    assert.equal(preview.items[0].id, id);
+    assert.equal(preview.items[0].preview, true);
+    assert.equal(preview.unreadCount, 0);
+    clock = at;
+    const due = await host.list({unread:true});
+    assert.equal(due.items[0].id, id);
+    assert.equal(due.items[0].preview, false);
+    assert.equal(due.unreadCount, 1);
+  } finally {
+    await host?.close();
+    if (dirname(profile) === base && profile.startsWith(join(base,'dsh-inbox-window-'))) await rm(profile,{recursive:true,force:true});
+  }
+});
 test('CLI receipt survives Host restart, concurrent retries and read-state changes', async () => {
   const base = await realpath(tmpdir());
   const profile = await mkdtemp(join(base, 'dsh-inbox-e2e-'));

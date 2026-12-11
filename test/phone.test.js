@@ -60,6 +60,10 @@ test('wire: level, at and repeat are validated; servers normalize to an origin',
   for (const level of ['loud', '', 'ALARM', 3]) assert.throws(() => makeRequest({ title: 'a', level }));
   assert.equal(makeRequest({ title: 'a', at: '2026-12-06T07:00:00+08:00' }).at, '2026-12-06T07:00:00+08:00');
   for (const at of ['2026-12-06 07:00', '2026-12-06T07:00', 'tomorrow', '2026-13-06T07:00:00Z', 123]) assert.throws(() => makeRequest({ title: 'a', at }), undefined, String(at));
+  const scheduled={title:'a',at:'2026-12-06T07:00:00Z'};
+  for (const previewMinutes of [0,15,10080]) assert.equal(makeRequest({...scheduled,previewMinutes}).previewMinutes,previewMinutes);
+  for (const previewMinutes of [-1,10081,0.5,'15',null,true,undefined]) assert.throws(()=>makeRequest({...scheduled,previewMinutes}));
+  assert.throws(()=>makeRequest({title:'a',previewMinutes:0}));
   assert.throws(() => makeRequest({ title: 'a', repeat: '60x10' })); // repeat requires alarm
   assert.throws(() => makeRequest({ title: 'a', level: 'notify', repeat: '60x10' }));
   assert.equal(makeRequest({ title: 'a', level: 'alarm', repeat: '60x10' }).repeat, '60x10');
@@ -152,12 +156,17 @@ test('transient failures retry with backoff and permanent failures stop; the rec
 test('a scheduled send hands the time to the server, starts its repeats from it, and drops the schedule once it is past', async t => {
   const f = await fixture(t);
   const at = new Date(T0 + 3600_000).toISOString(); // one hour ahead of the injected clock
-  await send(f.dir, { title: 'stand-up', body: '07:00', level: 'alarm', at, repeat: '30x2' });
+  await send(f.dir, { title: 'stand-up', body: '07:00', level: 'alarm', at, previewMinutes:60, repeat: '30x2' });
   await settled(f.dir);
   assert.equal(f.calls.length, 1);
-  assert.equal(f.calls[0].body.delay, at); assert.equal(f.calls[0].body.timezone, 'UTC');
+  assert.equal((await f.host.list()).items[0].preview,true);
+  assert.equal(f.calls[0].body.previewMinutes,undefined); assert.equal(f.calls[0].body.delay, at); assert.equal(f.calls[0].body.timezone, 'UTC');
   assert.deepEqual(deliveries(f.dir).map(r => [r.status, r.repeat_left, r.next_at]), [['scheduled', 2, T0 + 3600_000]]);
-  f.advance(3600_000 + 1000); f.poke();
+  f.advance(3600_000 - 60000);
+  assert.deepEqual(f.host.ack(deliveries(f.dir)[0].ack_token),{changed:0});
+  await send(f.dir,{title:'immediate'}); assert.deepEqual(f.host.markAllRead(),{changed:1});
+  assert.equal(deliveries(f.dir)[0].repeat_left,2);
+  f.advance(61000); f.poke();
   await settled(f.dir, 2);
   assert.equal(f.calls[1].body.delay, undefined); assert.equal(f.calls[1].body.priority, 5);
   assert.deepEqual(deliveries(f.dir).map(r => [r.status, r.repeat_left, r.next_at]), [['sent', 1, T0 + 3600_000 + 1000 + 30_000]]);
@@ -246,4 +255,11 @@ test('test() pushes a transient message without storing a notice and reports the
   assert.deepEqual(await g.host.test('notify'), { ok: false, receipt: null, error: 'HTTP 400: nope' });
   const h = await fixture(t, { channels: [] });
   assert.deepEqual(await h.host.test('notify'), { ok: false, error: 'unconfigured', receipt: null });
+});
+
+test('short delays ring at due time rather than being handed to ntfy as an immediate message',async t=>{
+  const f=await fixture(t); const due=T0+5000;
+  await send(f.dir,{title:'soon',level:'alarm',at:new Date(due).toISOString()});
+  assert.equal(f.calls.length,0); assert.equal(deliveries(f.dir)[0].next_at,due);
+  f.advance(5000); f.poke(); await settled(f.dir); assert.equal(f.calls.length,1); assert.equal(f.calls[0].body.delay,undefined);
 });

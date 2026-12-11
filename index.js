@@ -115,7 +115,7 @@ export async function apply(ctx, config = {}) {
       try { changed = host.ack(new URL(req.url, 'http://dsh').pathname.split('/').pop() || ''); } catch { res.writeHead(503, {'content-type':'text/plain; charset=utf-8','cache-control':'no-store'}); return res.end('通知服务暂不可用。'); }
       const head = '<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DSH 通知</title><body style="font:16px/1.6 system-ui;margin:15vh 1.5em;color:#222">';
       res.writeHead(200, {'content-type':'text/html; charset=utf-8', 'cache-control':'no-store'});
-      res.end(req.method === 'HEAD' ? undefined : head + `<p>${changed.changed ? '已标记为已读，重复提醒已停止。' : '这条通知已经处理过了。'}</p></body></html>`);
+      res.end(req.method === 'HEAD' ? undefined : head + `<p>${changed.changed ? '已标记为已读，重复提醒已停止。' : '通知未更改：可能尚未到点、已处理或链接无效。'}</p></body></html>`);
     }}));
   }
   const view = (c = cfg) => ({readDays:c.readRetentionDays, enabled:!!c.phoneEnabled, server:c.phoneServer, timeZone:c.phoneTimeZone, quietStart:c.phoneQuietStart, quietEnd:c.phoneQuietEnd,

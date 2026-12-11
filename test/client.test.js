@@ -141,6 +141,45 @@ test('other tabs follow a remembered change, a cleared key returns to the defaul
   assert.equal(c.state().unreadOnly,true);c.calls[0].ok(snapshot('c',[item(1)]));await flush();c.api.filter(false);assert.equal(c.state().unreadOnly,false);assert.deepEqual(c.calls[2].args,{query:{}}); // the page still switches
   b.dispose();b.win.dispatchEvent(follow(KEY,'0'));assert.equal(b.calls.length,4);assert.equal(b.state().unreadOnly,true); // a disposed page stops listening
 });
+test('a preview stays visible but cannot be marked, counted or claimed for a banner before due',async t=>{
+  const f=fixture(t), upcoming={...item(7),scheduledAt:4000,preview:true};
+  f.calls[0].ok(snapshot('start',[]));await flush();
+  f.calls[1].ok({...snapshot('preview',[upcoming],0),latestUnread:null,totalCount:1,readCount:0});await flush();
+  assert.equal(f.state().rows[0].scheduledAt,4000);assert.equal(f.state().rows[0].preview,true);
+  assert.equal(f.state().count,0);assert.equal(f.state().readCount,0);assert.equal(f.state().banner,null);
+  await f.api.mark(7);await f.api.mark();assert.equal(f.calls.length,3);
+  const due={...upcoming,preview:false};f.calls[2].ok({...snapshot('due',[due]),readCount:0});await flush();
+  assert.equal(f.state().rows[0].preview,false);assert.equal(f.state().count,1);assert.equal(f.state().banner.id,7);
+  const marked=f.api.mark(7);assert.equal(f.calls[4].method,'notifications/markRead');f.calls[4].ok({changed:1});await marked;
+});
+
+test('a reminder created before another banner still alerts once across tabs at its due time',async t=>{
+  const db=fakeIDB(), tabs=[fixture(t,db),fixture(t,db)];
+  const upcoming={...item(1),preview:true,scheduledAt:3000}, instant={...item(2),createdAt:2000}, due={...upcoming,preview:false};
+  for (const f of tabs) f.calls[0].ok({...snapshot('preview',[upcoming],0),latestUnread:null});await flush();
+  for (const f of tabs) f.calls[1].ok(snapshot('instant',[instant,upcoming],1));await flush();
+  assert.equal(tabs.filter(f=>f.state().banner?.id===2).length,1);
+  for (const f of tabs) f.calls[2].ok({...snapshot('due',[instant,due]),latestUnread:due});await flush();
+  assert.equal(tabs.filter(f=>f.state().banner?.id===1).length,1);assert.ok(tabs.every(f=>f.state().count===2));
+  for (const f of tabs) f.calls[3].ok(snapshot('read',[instant]));await flush();assert.ok(tabs.every(f=>!f.state().banner));
+});
+
+test('scheduled inbox pages pass an opaque host cursor unchanged',async t=>{
+  const f=fixture(t), opaque='3000:9';f.calls[0].ok(snapshot('initial',[item(10)],1,opaque));await flush();
+  const request=f.api.older();assert.deepEqual(f.calls[2].args,{query:{before:opaque,unread:true}});
+  f.calls[2].ok(snapshot('initial',[item(9)]));await request;assert.equal(f.state().previous,true);
+});
+
+test('changing read retention never writes phone credentials',()=>{
+  // Capture the pure patch builder from the factory without exporting a production API.
+  let build;const window={__ModuleLoader__:{load(def){def.factory(()=>({}));}}};
+  vm.runInNewContext(source.replace('return { inject:', 'capture(settingsPatch); return { inject:'),{window,capture(fn){build=fn;}});
+  const config={readDays:7,enabled:false,server:'https://ntfy.sh',quietStart:'',quietEnd:'',timeZone:'Asia/Shanghai',ackBase:null,topicMasked:''};
+  const form={...config,ackBase:'',topic:'',token:''};
+  for (const value of ['1','365']) assert.deepEqual(JSON.parse(JSON.stringify(build({...form,readDays:value},config))),{readDays:Number(value)});
+  for (const value of ['',0,366,1.5]) assert.throws(()=>build({...form,readDays:value},config),/input-invalid/);
+});
+
 test('settings typography follows the native settings pages through the --dsw-font-* tokens',()=>{
   assert.match(source,/\.dsh-n-settings\{[^}]*font:var\(--dsw-font-s-14\)/);
   assert.match(source,/\.dsh-n-settings h2\{[^}]*font:var\(--dsw-font-base-strong-16\)/);

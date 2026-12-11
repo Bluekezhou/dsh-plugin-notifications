@@ -41,7 +41,7 @@ test('all flags produce one NDJSON request and sanitized structured receipts',as
 });
 test('rejects malformed arguments as exit 2, without connecting',async()=>{
   for(const args of [[],['send'],['send','--title','  '],['send','--title'],['send','--title','x','--dedupe-key',''],['send','--title','x','--title','y'],['send','--title','x','--url','http://example.org'],['send','--title','x','--url','https://foo:pass@example.org'],['send','--title','a'.repeat(201)],['send','--title','x','--unknown'],['send','--title','x','--json=1'],
-    ['send','--title','x','--level','loud'],['send','--title','x','--at','tomorrow'],['send','--title','x','--level','notify','--repeat','60x3'],['send','--title','x','--level','alarm','--repeat','5x3'],['send','--title','x','--repeat','60x99']]) {
+    ['send','--title','x','--level','loud'],['send','--title','x','--at','tomorrow'],['send','--title','x','--preview-minutes','15'], ...['','1.5','-1','NaN','10081'].map(n=>['send','--title','x','--at','2026-12-06T07:00:00+08:00',`--preview-minutes=${n}`]),['send','--title','x','--level','notify','--repeat','60x3'],['send','--title','x','--level','alarm','--repeat','5x3'],['send','--title','x','--repeat','60x99']]) {
     const r=await run(args);assert.equal(r.code,2,args.join(' '));assert.equal(r.out,'');
   }
   assert.equal((await run(['--help'])).code,0);

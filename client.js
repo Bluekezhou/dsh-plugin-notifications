@@ -4,43 +4,47 @@ window.__ModuleLoader__.load({
     const { createElement: h, useEffect, useRef, useState } = require('react');
     const ns = 'dsh-notifications', settings = 'dsh-notifications-settings';
     const copy = {
-      zh: { center: '通知中心', unread: '未读', read: '已读', close: '关闭', dismiss: '收起横幅（保留未读）', view: '查看通知', mark: '标为已读', all: '全部标为已读', empty: '还没有通知', loading: '正在读取通知…', retry: '重新连接', offline: '通知同步中断，正在重试。', failed: '操作失败，请重试。', older: '更早的通知', newer: '较新的通知', link: '打开链接（新标签页）' },
-      en: { center: 'Notification center', unread: 'Unread', read: 'Read', close: 'Close', dismiss: 'Dismiss banner (keep unread)', view: 'View notifications', mark: 'Mark as read', all: 'Mark all as read', empty: 'No notifications yet', loading: 'Loading notifications…', retry: 'Reconnect', offline: 'Notification sync interrupted. Retrying.', failed: 'Action failed. Please try again.', older: 'Older notifications', newer: 'Newer notifications', link: 'Open link (new tab)' },
+      zh: { center: '通知中心', unread: '未读', read: '已读', close: '关闭', dismiss: '收起横幅（保留未读）', view: '查看通知', mark: '标为已读', all: '全部标为已读', empty: '目前没有可显示的通知。创建定时提醒时，可指定提前多久显示。', loading: '正在读取通知…', retry: '重新连接', offline: '通知同步中断，正在重试。', failed: '操作失败，请重试。', older: '更早的通知', newer: '较新的通知', link: '打开链接（新标签页）' },
+      en: { center: 'Notification center', unread: 'Unread', read: 'Read', close: 'Close', dismiss: 'Dismiss banner (keep unread)', view: 'View notifications', mark: 'Mark as read', all: 'Mark all as read', empty: 'No notifications to show. Choose how early a scheduled reminder appears when you create it.', loading: 'Loading notifications…', retry: 'Reconnect', offline: 'Notification sync interrupted. Retrying.', failed: 'Action failed. Please try again.', older: 'Older notifications', newer: 'Newer notifications', link: 'Open link (new tab)' },
     };
     Object.assign(copy.zh,{clear:'清除已读',clearConfirm:'删除所有已读通知？此操作无法撤销。',cleared:'已清除已读通知。',nothing:'没有可清除的已读通知。',policy:'已读通知保留 {days} 天，最多保留 {max} 条，超出时自动清理最早的通知。'});
     Object.assign(copy.en,{clear:'Clear read',clearConfirm:'Delete all read notifications? This cannot be undone.',cleared:'Read notifications cleared.',nothing:'No read notifications to clear.',policy:'Read notifications are kept for {days} days, up to {max} in total; the oldest are removed automatically.'});
     Object.assign(copy.zh,{unknown:'未读数待同步',saved:'已标为已读。',savedAll:'已全部标为已读。',unchanged:'已是已读状态。',saving:'正在保存…',cache:'正在显示上次同步的通知。'});
     Object.assign(copy.en,{unknown:'Unread count unavailable',saved:'Marked as read.',savedAll:'All marked as read.',unchanged:'Already marked as read.',saving:'Saving…',cache:'Showing previously synced notifications.'});
     // "Unread only" view of the inbox, the default; the page comes filtered from the host.
-    Object.assign(copy.zh,{filterLabel:'显示范围',filterAll:'全部',filterUnread:'仅未读',emptyUnread:'没有未读通知'});
-    Object.assign(copy.en,{filterLabel:'Show',filterAll:'All',filterUnread:'Unread only',emptyUnread:'No unread notifications'});
+    Object.assign(copy.zh,{filterLabel:'显示范围',filterAll:'全部',filterUnread:'未读和待提醒',emptyUnread:'目前没有未读或待提醒通知。创建定时提醒时，可指定提前多久显示。'});
+    Object.assign(copy.en,{filterLabel:'Show',filterAll:'All',filterUnread:'Unread & upcoming',emptyUnread:'No unread or upcoming reminders. Choose how early a scheduled reminder appears when you create it.'});
     // Read-notice retention, alongside the phone settings in the same section.
     Object.assign(copy.zh,{readDays:'已读通知保留天数',readDaysHint:'标为已读后保留这么多天，到期自动删除；可填 1–365，默认 7。'});
     Object.assign(copy.en,{readDays:'Days to keep read notices',readDaysHint:'Read notices are kept this many days, then deleted automatically. 1–365, default 7.'});
+    Object.assign(copy.zh,{preview:'待提醒',due:'提醒时间',settingsSaved:'设置已保存。'});
+    Object.assign(copy.en,{preview:'Upcoming',due:'Reminder time',settingsSaved:'Settings saved.'});
     // Levels and the phone leg of each notification.
     Object.assign(copy.zh,{levelInfo:'仅收件箱',levelNotify:'手机通知',levelAlarm:'闹钟',phoneSent:'已推送手机',phonePending:'等待推送手机…',phoneScheduled:'已定时推送手机',phoneFailed:'手机推送失败',phoneSkipped:'免打扰时段，未推送手机',phoneUnconfigured:'未配置手机推送',phoneReadFirst:'推送前已在网页端读过，未推送手机'});
     Object.assign(copy.en,{levelInfo:'Inbox only',levelNotify:'Phone notice',levelAlarm:'Alarm',phoneSent:'Pushed to phone',phonePending:'Waiting to push to phone…',phoneScheduled:'Scheduled for the phone',phoneFailed:'Phone push failed',phoneSkipped:'Quiet hours: not pushed',phoneUnconfigured:'Phone push not configured',phoneReadFirst:'Read on the web before the push; not pushed'});
     // Settings section.
-    Object.assign(copy.zh,{settingsTitle:'通知与手机推送',settingsIntro:'notify 和 alarm 级别的通知会同时推送到手机；免打扰时段内 notify 只进收件箱，alarm 照常响。Topic 就是密码，只保存在本机凭据里。',enabled:'启用手机推送',server:'ntfy 服务器',topic:'Topic（即密码）',topicHint:'当前：{masked}。留空保存则清除。',token:'访问令牌（可选，自建服务器用）',quiet:'免打扰时段',quietStart:'开始',quietEnd:'结束',quietOff:'关闭',timeZone:'时区',ackBase:'「知道了」回调地址',ackBaseHint:'手机点「知道了」时访问的 DSH 地址；留空用原生地址。手机需能连到该地址（同一内网或 VPN）。',save:'保存',testNotify:'发送 notify 测试',testAlarm:'发送 alarm 测试',testOk:'已交给推送服务器（回执 {id}）。',testFail:'推送失败：{error}',unconfigured:'尚未启用或未填写 Topic / 服务器，手机推送不会发送。',invalid:'填写有误，请检查后重试。',unavailable:'当前 profile 无法保存这项设置。'});
-    Object.assign(copy.en,{settingsTitle:'Notifications and phone push',settingsIntro:'notify and alarm levels also reach your phone. During quiet hours notify stays in the inbox while alarm still rings. The topic is the password and is kept in the local credential store.',enabled:'Enable phone push',server:'ntfy server',topic:'Topic (acts as the password)',topicHint:'Current: {masked}. Save empty to clear.',token:'Access token (optional, self-hosted servers)',quiet:'Quiet hours',quietStart:'Start',quietEnd:'End',quietOff:'Off',timeZone:'Time zone',ackBase:'"Acknowledged" callback URL',ackBaseHint:'The DSH address the phone opens when you tap Acknowledged; empty uses the native origin. The phone must reach it (same LAN or VPN).',save:'Save',testNotify:'Send notify test',testAlarm:'Send alarm test',testOk:'Handed to the push server (receipt {id}).',testFail:'Push failed: {error}',unconfigured:'Not enabled, or topic / server missing: nothing will be pushed.',invalid:'Some values are invalid. Check and retry.',unavailable:'This setting cannot be saved in this profile.'});
+    Object.assign(copy.zh,{settingsTitle:'通知与手机推送',settingsIntro:'notify 和 alarm 级别的通知会同时推送到手机；免打扰时段内 notify 只进收件箱，alarm 照常响。Topic 就是密码，只保存在本机凭据里。',enabled:'启用手机推送',server:'ntfy 服务器',topic:'Topic（即密码）',topicHint:'当前：{masked}。留空保留当前 Topic。',token:'访问令牌（可选，自建服务器用）',quiet:'免打扰时段',quietStart:'开始',quietEnd:'结束',quietOff:'关闭',timeZone:'时区',ackBase:'「知道了」回调地址',ackBaseHint:'手机点「知道了」时访问的 DSH 地址；留空用原生地址。手机需能连到该地址（同一内网或 VPN）。',save:'保存',testNotify:'发送 notify 测试',testAlarm:'发送 alarm 测试',testOk:'已交给推送服务器（回执 {id}）。',testFail:'推送失败：{error}',unconfigured:'尚未启用或未填写 Topic / 服务器，手机推送不会发送。',invalid:'填写有误，请检查后重试。',unavailable:'当前 profile 无法保存这项设置。'});
+    Object.assign(copy.en,{settingsTitle:'Notifications and phone push',settingsIntro:'notify and alarm levels also reach your phone. During quiet hours notify stays in the inbox while alarm still rings. The topic is the password and is kept in the local credential store.',enabled:'Enable phone push',server:'ntfy server',topic:'Topic (acts as the password)',topicHint:'Current: {masked}. Leave blank to keep the current topic.',token:'Access token (optional, self-hosted servers)',quiet:'Quiet hours',quietStart:'Start',quietEnd:'End',quietOff:'Off',timeZone:'Time zone',ackBase:'"Acknowledged" callback URL',ackBaseHint:'The DSH address the phone opens when you tap Acknowledged; empty uses the native origin. The phone must reach it (same LAN or VPN).',save:'Save',testNotify:'Send notify test',testAlarm:'Send alarm test',testOk:'Handed to the push server (receipt {id}).',testFail:'Push failed: {error}',unconfigured:'Not enabled, or topic / server missing: nothing will be pushed.',invalid:'Some values are invalid. Check and retry.',unavailable:'This setting cannot be saved in this profile.'});
     function safeLink(url) {
       if (typeof url !== 'string' || !/^https:\/\//i.test(url) || /[\s\\\u0000-\u001f\u007f]/u.test(url)) return null;
       try { const u = new URL(url); return u.protocol === 'https:' && !u.username && !u.password && u.hostname ? u.href : null; } catch { return null; }
     }
     const levelKey = n => n?.level === 'alarm' ? 'levelAlarm' : n?.level === 'notify' ? 'levelNotify' : 'levelInfo';
     const phoneKey = p => !p ? null : p.status==='failed' && p.error==='unconfigured' ? 'phoneUnconfigured' : p.status==='failed' && p.error==='read' ? 'phoneReadFirst' : ({sent:'phoneSent',scheduled:'phoneScheduled',pending:'phonePending',failed:'phoneFailed',skipped:'phoneSkipped'})[p.status] ?? 'phoneFailed';
-    // Atomically share only a high-water ID (no notification content) between
-    // tabs on this origin. A single readwrite transaction serializes claimants.
-    async function claim(win, inboxId, id) {
+    // A scheduled notice can come due after newer IDs. Share the host's delivery
+    // order (time, ID), not inbox page order, atomically across tabs.
+    const delivery = item => item && !item.preview && item.readAt == null ? [Math.max(item.createdAt, item.scheduledAt ?? item.createdAt), item.id] : null;
+    const later = (a,b) => a && (!b || a[0] > b[0] || (a[0] === b[0] && a[1] > b[1]));
+    async function claim(win, inboxId, stamp) {
       if (typeof inboxId !== 'string' || !inboxId) return false;
       const db = await new Promise((resolve,reject) => {
-        const open = win.indexedDB.open('dsh-notification-banners-v1',1);
+        const open = win.indexedDB.open('dsh-notification-banners-v2',1);
         open.onupgradeneeded = () => open.result.createObjectStore('seen');
         open.onerror = () => reject(open.error); open.onsuccess = () => resolve(open.result);
       });
       try { return await new Promise((resolve,reject) => {
         const tx=db.transaction('seen','readwrite'), store=tx.objectStore('seen'), read=store.get(inboxId); let claimed=false;
-        read.onsuccess=()=>{ if (!(read.result>=id)) { store.put(id,inboxId); claimed=true; } };
+        read.onsuccess=()=>{ if (later(stamp,read.result)) { store.put(stamp,inboxId); claimed=true; } };
         tx.oncomplete=()=>resolve(claimed); tx.onabort=()=>reject(tx.error);
       }); } finally { db.close(); }
     }
@@ -54,7 +58,7 @@ window.__ModuleLoader__.load({
       const listeners = new Set();
       const state = { getSnapshot: () => s, subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); } };
       let store = null; try { store = win.localStorage || null; } catch { /* Storage blocked: the choice lasts for this page only. */ }
-      let s = { open: false, count: null, total: null, retention: null, feedback: null, banner: null, rows: [], next: null, previous: false, unreadOnly: remembered(store), status: 'loading', paging: false, marking: false, failed: false };
+      let s = { open: false, count: null, total: null, readCount: null, retention: null, feedback: null, banner: null, rows: [], next: null, previous: false, unreadOnly: remembered(store), status: 'loading', paging: false, marking: false, failed: false };
       let rev, home, bannerTimer, stack = [], target = [], watch, page, action, timer, backoff = 800, disposed = false;
       const publish = patch => { if (!disposed) { s = { ...s, ...patch }; for (const fn of listeners) fn(); } };
       async function call(method, args, signal) {
@@ -78,25 +82,27 @@ window.__ModuleLoader__.load({
       function dismiss() { win.clearTimeout(bannerTimer); publish({banner:null}); }
       async function showLive(p,request) {
         const item=p.latestUnread;
-        if (!item || win.document.hidden || s.open) return;
+        if (!delivery(item) || win.document.hidden || s.open) return;
         try {
-          if (!await claim(win,p.inboxId,item.id) || request.signal.aborted || disposed || win.document.hidden || s.open || home?.latestUnread?.id!==item.id) return;
+          if (!await claim(win,p.inboxId,delivery(item)) || request.signal.aborted || disposed || win.document.hidden || s.open || home?.latestUnread?.id!==item.id) return;
           win.clearTimeout(bannerTimer); publish({banner:item}); bannerTimer=win.setTimeout(dismiss,7000);
         } catch { /* Storage unavailable: retain the bell/list instead of replaying. */ }
       }
       async function sync(request) {
         try {
-          let cursor;
+          let cursor, highWater;
           while (!request.signal.aborted) {
             const p = await list(cursor === undefined ? scope() : { since: cursor, ...scope() }, request.signal);
             if (request.signal.aborted) return;
             if (typeof p.revision !== 'string' || !p.revision) throw Error('revision');
-            const changed = rev !== p.revision, previousTop=home?.items[0]?.id ?? 0;
-            const live = cursor !== undefined && p.inboxId === home?.inboxId && p.latestUnread?.id > previousTop;
+            const changed = rev !== p.revision || p.inboxId !== home?.inboxId;
+            const stamp = delivery(p.latestUnread), sameInbox = p.inboxId === home?.inboxId;
+            const live = cursor !== undefined && sameInbox && later(stamp, highWater);
+            if (!sameInbox || later(stamp, highWater)) highWater = stamp;
             cursor = rev = p.revision; home = p; backoff = 800;
             if (changed || s.status !== 'ready') {
               if (s.banner && s.banner.id !== p.latestUnread?.id) dismiss();
-              publish({ status: 'ready', count: p.unreadCount, total: p.totalCount ?? null, retention: p.retention ?? null });
+              publish({ status: 'ready', count: p.unreadCount, total: p.totalCount ?? null, readCount: p.readCount ?? (p.totalCount == null ? null : p.totalCount - p.unreadCount), retention: p.retention ?? null });
               if (live) void showLive(p,request);
               if (target.length) void navigate(target); else showPage(p, []);
             }
@@ -114,6 +120,7 @@ window.__ModuleLoader__.load({
       function visible() { if (!win.document.hidden) restart(); }
       async function mark(id) {
         if (s.status !== 'ready' || s.marking || disposed) return;
+        if (id == null ? !s.count : s.rows.some(n => n.id === id && n.preview)) return;
         const req = action = new AbortController(); publish({ marking: true, failed: false, feedback: null });
         try { const result = await call(id == null ? 'markAllRead' : 'markRead', id == null ? {} : { id }, req.signal); if (!req.signal.aborted) { publish({feedback:result.changed ? (id == null ? 'savedAll' : 'saved') : 'unchanged'}); restart(); } }
         catch { if (!req.signal.aborted) publish({ failed: true }); }
@@ -197,15 +204,15 @@ window.__ModuleLoader__.load({
       const ref = useRef(null);
       useEffect(() => { const el=ref.current; el.showModal(); return () => { el.close(); if (!document.activeElement || document.activeElement===document.body) document.getElementById('dsh-notices-trigger')?.focus(); }; }, []);
       const rows = s.rows.map(n => {
-        const link = safeLink(n.url), date = new Date(n.createdAt), phoneKey_ = phoneKey(n.phone);
-        return h('article',{key:n.id}, h('div',{className:'dsh-n-tools'}, h('h3',null,n.title), h('span',{className:'dsh-n-tools'}, h('span',{className:n.level==='alarm'?'dsh-n-tag dsh-n-tag-alarm':'dsh-n-tag',title:n.level==='info'?undefined:t(levelKey(n))},t(levelKey(n))), h('small',null,t(n.readAt==null?'unread':'read')))),
-          h('small',null,h('time',{dateTime:date.toISOString()},date.toLocaleString(document.documentElement.lang || undefined)), phoneKey_ && [' · ', h('span',{className:phoneKey_==='phoneFailed'?'dsh-n-phone-failed':undefined,title:n.phone?.error??undefined}, t(phoneKey_))]),
+        const link = safeLink(n.url), date = new Date(n.scheduledAt ?? n.createdAt), phoneKey_ = phoneKey(n.phone);
+        return h('article',{key:n.id}, h('div',{className:'dsh-n-tools'}, h('h3',null,n.title), h('span',{className:'dsh-n-tools'}, h('span',{className:n.level==='alarm'?'dsh-n-tag dsh-n-tag-alarm':'dsh-n-tag',title:n.level==='info'?undefined:t(levelKey(n))},t(levelKey(n))), h('small',null,t(n.preview?'preview':n.readAt==null?'unread':'read')))),
+          h('small',null,n.scheduledAt!=null && `${t('due')}: `,h('time',{dateTime:date.toISOString()},date.toLocaleString(document.documentElement.lang || undefined)), phoneKey_ && [' · ', h('span',{className:phoneKey_==='phoneFailed'?'dsh-n-phone-failed':undefined,title:n.phone?.error??undefined}, t(phoneKey_))]),
           n.body && h('p',null,n.body),
-          h('div',{className:'dsh-n-tools'}, link && h('a',{href:link,target:'_blank',rel:'noopener noreferrer','aria-label':`${t('link')} · ${n.title} · ${new URL(link).host}`},t('link'),' · ',new URL(link).host), n.readAt==null && btn(t('mark'),()=>api.mark(n.id),{disabled:s.marking||s.status!=='ready','aria-label':`${t('mark')} · ${n.title}`})));
+          h('div',{className:'dsh-n-tools'}, link && h('a',{href:link,target:'_blank',rel:'noopener noreferrer','aria-label':`${t('link')} · ${n.title} · ${new URL(link).host}`},t('link'),' · ',new URL(link).host), !n.preview && n.readAt==null && btn(t('mark'),()=>api.mark(n.id),{disabled:s.marking||s.status!=='ready','aria-label':`${t('mark')} · ${n.title}`})));
       });
       return h('dialog',{ref,className:'dsh-n dsh-n-dialog','aria-labelledby':'dsh-n-title',onCancel:e=>{e.preventDefault();api.close();}},
         h('header',null,h('h2',{id:'dsh-n-title'},t('center')),btn(t('close'),api.close,{autoFocus:true})),
-        h('div',{className:'dsh-n-tools dsh-n-msg'},h('span',null,s.count==null?t('unknown'):`${t('unread')} · ${s.count}`),seg(t,api,s),h('span',{className:'dsh-n-tools'},btn(t('all'),()=>api.mark(),{disabled:!s.count||s.marking}),btn(t('clear'),()=>api.clear(t('clearConfirm')),{disabled:s.status!=='ready'||s.marking||s.total==null||s.total<=(s.count??0)}))),
+        h('div',{className:'dsh-n-tools dsh-n-msg'},h('span',null,s.count==null?t('unknown'):`${t('unread')} · ${s.count}`),seg(t,api,s),h('span',{className:'dsh-n-tools'},btn(t('all'),()=>api.mark(),{disabled:!s.count||s.marking}),btn(t('clear'),()=>api.clear(t('clearConfirm')),{disabled:s.status!=='ready'||s.marking||!s.readCount}))),
         h('div',{role:'status','aria-live':'polite'},(s.marking||s.feedback) && h('p',{className:'dsh-n-msg'},t(s.marking?'saving':s.feedback))),
         s.status==='offline' && h('div',{className:'dsh-n-msg',role:'status'},t('offline'),' ',s.rows.length>0 && t('cache'),' ',btn(t('retry'),api.restart)), s.failed && h('div',{className:'dsh-n-msg',role:'alert'},t('failed')),
         !rows.length && s.status!=='offline' && h('div',{className:'dsh-n-msg',role:'status'},t(s.status==='loading'?'loading':s.unreadOnly?'emptyUnread':'empty')),
@@ -217,7 +224,20 @@ window.__ModuleLoader__.load({
       return h(require('react').Fragment,null,h('style',null,css), s.open ? h(Panel,{t,api,s}) : b && h('aside',{className:'dsh-n dsh-n-banner','aria-label':t('center')},
         h('div',{role:'status'},h('small',null,t('unread'),' · ',s.count,' · ',t(levelKey(b))),h('h3',null,b.title),b.body && h('p',null,b.body)),h('div',{className:'dsh-n-tools'},btn(t('view'),()=>api.viewBanner(b),{'aria-label':`${t('view')} · ${b.title}`}),btn('×',api.dismiss,{'aria-label':t('dismiss'),title:t('dismiss')}))));
     }
-    // Settings → Notifications: phone channel, quiet hours, and live test pushes.
+    // A web-only change must not touch the credential store (even if no topic exists).
+    function settingsPatch(form, config) {
+      const patch = {};
+      for (const key of ['readDays','enabled','server','timeZone','quietStart','quietEnd','ackBase']) {
+        const numeric = key === 'readDays';
+        const value = numeric ? Number(form[key]) : form[key];
+        if (numeric && (form[key] === '' || !Number.isInteger(value) || value < 1 || value > 365)) throw Error('input-invalid');
+        if (value !== (config[key] ?? '')) patch[key] = value;
+      }
+      if (form.topic !== '') patch.topic = form.topic;
+      if (form.token !== '') patch.token = form.token;
+      return patch;
+    }
+    // Settings → Notifications: inbox retention, phone channel, quiet hours, and live test pushes.
     // Every operation is the owner-only Host method behind it; the panel adds no logic.
     function Settings({ t, rpc }) {
       const [config, setConfig] = useState(null), [form, setForm] = useState(null), [busy, setBusy] = useState(false), [message, setMessage] = useState(null);
@@ -236,12 +256,10 @@ window.__ModuleLoader__.load({
       if (!form) return h('section', { className: 'dsh-n-settings', id: settings }, h('style', null, css), h('h2', null, t('settingsTitle')), h('p', { role: 'status' }, t(message?.key ?? 'loading')));
       const field = (key, label, props = {}) => h('label', null, h('span', null, t(label)), h('input', { type: props.type ?? 'text', value: form[key], disabled: busy, autoComplete: 'off', spellCheck: false, ...props, onChange: e => setForm({ ...form, [key]: e.target.value }) }));
       const save = () => run(async signal => {
-        const patch = { readDays: Number(form.readDays), enabled: form.enabled, server: form.server, timeZone: form.timeZone, quietStart: form.quietStart, quietEnd: form.quietEnd, ackBase: form.ackBase };
-        if (form.topic !== '' || config.topicMasked === '') patch.topic = form.topic;
-        if (form.token !== '') patch.token = form.token;
+        const patch = settingsPatch(form, config);
         const r = await rpc.call('/api', 'notifications/savePhone', { args: { patch } }, signal);
         if (!r.ok) throw Error(r.error?.code || 'rpc');
-        if (!signal.aborted) { setConfig(r.value); setMessage({ kind: 'ok', key: 'saved' }); }
+        if (!signal.aborted) { setConfig(r.value); setMessage({ kind: 'ok', key: 'settingsSaved' }); }
       });
       const test = level => run(async signal => {
         const r = await rpc.call('/api', 'notifications/test', { args: { input: { level } } }, signal);
@@ -249,10 +267,10 @@ window.__ModuleLoader__.load({
         if (signal.aborted) return;
         setMessage(r.value.ok ? { kind: 'ok', text: t('testOk').replace('{id}', r.value.receipt ?? '—') } : { kind: 'error', text: r.value.error === 'unconfigured' ? t('unconfigured') : t('testFail').replace('{error}', r.value.error ?? '') });
       });
-      return h('section', { className: 'dsh-n-settings', id: settings }, h('style', null, css), h('h2', null, t('settingsTitle')), h('p', null, t('settingsIntro')),
+      return h('form', { className: 'dsh-n-settings', id: settings, onSubmit: e => { e.preventDefault(); void save(); } }, h('style', null, css), h('h2', null, t('settingsTitle')), h('p', null, t('settingsIntro')),
         config && !config.configured && h('p', { role: 'status' }, t('unconfigured')),
         message && h('p', { role: message.kind === 'error' ? 'alert' : 'status' }, message.text ?? t(message.key)),
-        field('readDays', 'readDays', { type: 'number', min: 1, max: 365, step: 1 }), h('p', null, h('small', null, t('readDaysHint'))),
+        field('readDays', 'readDays', { type: 'number', required: true, min: 1, max: 365, step: 1 }), h('p', null, h('small', null, t('readDaysHint'))),
         h('div', { className: 'dsh-n-settings-check' }, h('input', { id: settings + '-enabled', type: 'checkbox', checked: form.enabled, disabled: busy, onChange: e => setForm({ ...form, enabled: e.target.checked }) }), h('label', { htmlFor: settings + '-enabled' }, t('enabled'))),
         field('server', 'server', { placeholder: 'https://ntfy.sh' }),
         field('topic', 'topic', { type: 'password', placeholder: 'dsh-…', autoComplete: 'new-password' }),
@@ -261,7 +279,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'dsh-n-settings-row' }, h('span', null, t('quiet')), field('quietStart', 'quietStart', { placeholder: '23:00', 'aria-label': t('quietStart') }), h('span', null, '–'), field('quietEnd', 'quietEnd', { placeholder: '07:00', 'aria-label': t('quietEnd') }), h('small', null, config?.quiet ? '' : t('quietOff'))),
         field('timeZone', 'timeZone', { placeholder: 'Asia/Shanghai' }),
         field('ackBase', 'ackBase', { placeholder: 'http://172.21.80.197:7891' }), h('p', null, h('small', null, t('ackBaseHint'))),
-        h('div', { className: 'dsh-n-settings-row' }, btn(t('save'), save, { disabled: busy, type: 'submit' }), btn(t('testNotify'), () => test('notify'), { disabled: busy || !config?.configured }), btn(t('testAlarm'), () => test('alarm'), { disabled: busy || !config?.configured })));
+        h('div', { className: 'dsh-n-settings-row' }, btn(t('save'), undefined, { disabled: busy, type: 'submit' }), btn(t('testNotify'), () => test('notify'), { disabled: busy || !config?.configured }), btn(t('testAlarm'), () => test('alarm'), { disabled: busy || !config?.configured })));
     }
     return { inject:['slots','locale','connection'], apply(ctx) {
       ctx.effect(() => ctx.locale.register(ns,copy)); let api;

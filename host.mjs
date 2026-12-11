@@ -6,7 +6,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {randomBytes, randomUUID} from 'node:crypto';
 import {LEVELS, MAX_FRAME, parseRequest, socketPath} from './wire.mjs';
 
-const cols='id,title,body,url,created_at AS createdAt,read_at AS readAt,level';
+const cols='id,title,body,url,created_at AS createdAt,read_at AS readAt,level,scheduled_at AS scheduledAt';
 const checkId = id => {if (!Number.isSafeInteger(id) || id<1) throw new TypeError('Invalid notification id');};
 function prepareFiles(profileDir,dir) {
   const uid=process.getuid(), profile=lstatSync(profileDir);
@@ -25,6 +25,7 @@ function prepareFiles(profileDir,dir) {
 export const DAY=86400000;
 // Days a notice stays after being read. The plugin config may override it (1-365).
 export const DEFAULT_READ_DAYS=7;
+export const DEFAULT_PREVIEW_MINUTES=15;
 // Read notices are purged after readMs; the inbox never holds more than maxItems
 // (oldest read first, then oldest unread). Purged dedupe keys stay as tombstones
 // so a retried send is still answered `already_exists` instead of re-alerting.
@@ -53,7 +54,7 @@ const ACK_TOKEN=/^[A-Za-z0-9_-]{22,64}$/;
 
 function migrate(db) {
   const version=db.prepare('PRAGMA user_version').get().user_version;
-  if (version>3) throw Error('Unsupported database version');
+  if (version>5) throw Error('Unsupported database version');
   if (version===0) db.exec(SCHEMA);
   // v1 ids lacked AUTOINCREMENT: deleting the newest row would let SQLite reuse
   // its id, breaking client cursors and banner high-water marks. Rebuild once.
@@ -62,6 +63,14 @@ function migrate(db) {
     DROP TABLE notices_v1;`);
   db.exec(`${INDEXES} CREATE TABLE IF NOT EXISTS inbox_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1), uuid TEXT NOT NULL) STRICT;`);
   if (version<3) db.exec(V3);
+  // Older stores only recorded the schedule on configured phone deliveries.
+  if (version<4) db.exec(`ALTER TABLE notices ADD COLUMN scheduled_at INTEGER;
+    UPDATE notices SET scheduled_at=d.scheduled_for FROM deliveries d
+      WHERE d.notice_id=notices.id AND d.channel='phone' AND d.scheduled_for IS NOT NULL;
+    CREATE INDEX notice_schedule ON notices(scheduled_at) WHERE scheduled_at IS NOT NULL;
+    PRAGMA user_version=4;`);
+  if (version<5) db.exec(`ALTER TABLE notices ADD COLUMN preview_minutes INTEGER NOT NULL DEFAULT ${DEFAULT_PREVIEW_MINUTES} CHECK(preview_minutes BETWEEN 0 AND 10080);
+    PRAGMA user_version=5;`);
 }
 
 // Quiet hours demote `notify` to the inbox only; `alarm` always rings. The window
@@ -90,7 +99,6 @@ function openStore(file,{retention=RETENTION,now=Date.now,channels=[],policy=mak
   const db=new DatabaseSync(file);
   try {
     db.exec('PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;');
-    if (db.prepare('PRAGMA user_version').get().user_version>3) throw Error('Unsupported database version');
     db.exec('BEGIN IMMEDIATE');
     try {
       migrate(db);
@@ -100,16 +108,29 @@ function openStore(file,{retention=RETENTION,now=Date.now,channels=[],policy=mak
     const inboxId=db.prepare('SELECT uuid FROM inbox_identity WHERE singleton=1').get().uuid;
     // Earlier builds left a cancelled first delivery as `pending` without a due time; it will never post.
     db.exec("UPDATE deliveries SET status='failed', error='read', updated_at=CAST(strftime('%s','now') AS INTEGER)*1000 WHERE status='pending' AND next_at IS NULL");
-    const insert=db.prepare('INSERT INTO notices(title,body,url,dedupe_key,created_at,level) VALUES(?,?,?,?,?,?) ON CONFLICT(dedupe_key) DO NOTHING');
+    const insert=db.prepare('INSERT INTO notices(title,body,url,dedupe_key,created_at,level,scheduled_at,preview_minutes) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(dedupe_key) DO NOTHING');
     const previous=db.prepare('SELECT id FROM notices WHERE dedupe_key=?'), tombstone=db.prepare('SELECT id FROM dedupe_tombstones WHERE dedupe_key=?');
-    const recent=db.prepare(`SELECT ${cols} FROM notices ORDER BY id DESC LIMIT 51`), older=db.prepare(`SELECT ${cols} FROM notices WHERE id<? ORDER BY id DESC LIMIT 51`);
-    // The "unread only" view pages through the same unread index the badge counts.
-    const recentUnread=db.prepare(`SELECT ${cols} FROM notices WHERE read_at IS NULL ORDER BY id DESC LIMIT 51`), olderUnread=db.prepare(`SELECT ${cols} FROM notices WHERE read_at IS NULL AND id<? ORDER BY id DESC LIMIT 51`);
-    const count=db.prepare('SELECT count(*) AS n FROM notices WHERE read_at IS NULL'), total=db.prepare('SELECT count(*) AS n FROM notices'), newest=db.prepare(`SELECT ${cols} FROM notices WHERE read_at IS NULL ORDER BY id DESC LIMIT 1`);
-    const mark=db.prepare('UPDATE notices SET read_at=? WHERE id=? AND read_at IS NULL'),markAll=db.prepare('UPDATE notices SET read_at=? WHERE read_at IS NULL');
+    const previewAt='(scheduled_at-preview_minutes*60000)';
+    const visible=`(scheduled_at IS NULL OR ${previewAt}<=?)`;
+    const dueNow='(scheduled_at IS NULL OR scheduled_at<=?)';
+    const effective='max(created_at,coalesce(scheduled_at,created_at))';
+    // Keep numeric ID cursors (including the banner's direct jump) backwards compatible.
+    // A time-ordered page uses a self-contained key, even if its last row is later purged.
+    const hasSchedule=db.prepare(`SELECT 1 FROM notices WHERE ${previewAt}<=? LIMIT 1`);
+    const pages=[false,true].map(unread=>{
+      const base=`SELECT ${cols} FROM notices WHERE ${visible} ${unread?'AND read_at IS NULL':''}`;
+      return {byId:db.prepare(`${base} AND (? IS NULL OR id<?) ORDER BY id DESC LIMIT 51`),
+        byTime:db.prepare(`${base} AND (? IS NULL OR (${effective},id)<(?,?)) ORDER BY ${effective} DESC,id DESC LIMIT 51`)};
+    });
+    const counts=db.prepare(`SELECT count(*) AS totalCount, count(read_at) AS readCount,
+      count(*) FILTER (WHERE read_at IS NULL AND ${dueNow}) AS unreadCount FROM notices WHERE ${visible}`);
+    const newest=db.prepare(`SELECT ${cols} FROM notices WHERE read_at IS NULL AND ${dueNow}
+      ORDER BY ${effective} DESC,id DESC LIMIT 1`);
+    const nextAt=db.prepare(`SELECT min(CASE WHEN ${previewAt}>? THEN ${previewAt} ELSE scheduled_at END) AS at FROM notices WHERE scheduled_at>?`);
+    const mark=db.prepare(`UPDATE notices SET read_at=? WHERE id=? AND read_at IS NULL AND ${dueNow}`),markAll=db.prepare(`UPDATE notices SET read_at=? WHERE read_at IS NULL AND ${dueNow}`);
     const planDelivery=db.prepare(`INSERT INTO deliveries(notice_id,channel,status,attempts,next_at,scheduled_for,repeat_left,repeat_interval_ms,error,receipt,ack_token,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`);
-    const cancelRepeats=db.prepare(`UPDATE deliveries SET next_at=NULL, repeat_left=0, updated_at=? WHERE status IN ('sent','scheduled') AND repeat_left>0 AND (? IS NULL OR notice_id=?)`);
-    const byToken=db.prepare(`SELECT d.notice_id, n.read_at FROM deliveries d JOIN notices n ON n.id=d.notice_id WHERE d.channel='${CHANNEL}' AND d.ack_token=?`);
+    const cancelRepeats=db.prepare(`UPDATE deliveries SET next_at=NULL, repeat_left=0, updated_at=? WHERE status IN ('sent','scheduled') AND repeat_left>0 AND notice_id IN (SELECT id FROM notices WHERE read_at IS NOT NULL) AND (? IS NULL OR notice_id=?)`);
+    const byToken=db.prepare(`SELECT notice_id FROM deliveries WHERE channel='${CHANNEL}' AND ack_token=?`);
     const phoneQueries=new Map();
     const phoneOf = ids => {
       if (!ids.length) return [];
@@ -117,10 +138,10 @@ function openStore(file,{retention=RETENTION,now=Date.now,channels=[],policy=mak
       if (!q) {q=db.prepare(`SELECT notice_id, status, error FROM deliveries WHERE channel='${CHANNEL}' AND notice_id IN (${ids.map(()=>'?').join(',')})`); phoneQueries.set(ids.length,q);}
       return q.all(...ids);
     };
-    const decorate = items => {
+    const decorate = (items,t) => {
       if (!items.length) return items;
       const rows=new Map(phoneOf(items.map(x=>x.id)).map(r=>[r.notice_id,r]));
-      return items.map(({level,...n})=>({...n,level:LEVELS.includes(level)?level:'info',phone:rows.has(n.id)?{status:rows.get(n.id).status,error:rows.get(n.id).error}:null}));
+      return items.map(({level,...n})=>({...n,preview:n.readAt==null && n.scheduledAt!=null && n.scheduledAt>t,level:LEVELS.includes(level)?level:'info',phone:rows.has(n.id)?{status:rows.get(n.id).status,error:rows.get(n.id).error}:null}));
     };
     // Each victim set is expressed once and used for both the tombstone copy and the delete.
     const victims={
@@ -159,26 +180,33 @@ function openStore(file,{retention=RETENTION,now=Date.now,channels=[],policy=mak
       const count=repeat?Number(repeat.split('x')[1]):0, interval=repeat?Number(repeat.split('x')[0])*1000:null;
       planDelivery.run(id,CHANNEL,'pending',0,t, at?Date.parse(at):null, count, interval, null, null, ackBase?randomBytes(16).toString('base64url'):null, t);
     }
-    return {db,send({title,body='',url=null,dedupeKey=null,level='info',at=null,repeat=null}) {
+    return {db,send({title,body='',url=null,dedupeKey=null,level='info',at=null,repeat=null,previewMinutes=DEFAULT_PREVIEW_MINUTES}) {
       // SQLite autocommit + FULL sync: run() finishes committing before ACK.
       if (dedupeKey!=null) {const gone=tombstone.get(dedupeKey); if (gone) return {status:'already_exists',id:gone.id};}
-      const result=insert.run(title,body,url,dedupeKey,now(),level);
+      const result=insert.run(title,body,url,dedupeKey,now(),level,at?Date.parse(at):null,previewMinutes);
       if (!result.changes) return {status:'already_exists',id:previous.get(dedupeKey).id};
       const id=Number(result.lastInsertRowid); plan(id,{level,at,repeat});
       return {status:'created',id};
     },list(before,unread=false) {
-      if (before!==undefined && before!==null) checkId(before);
+
       // Only the page is filtered; the counts and the banner candidate stay profile-wide.
-      const open=unread?recentUnread:recent, paged=unread?olderUnread:older;
-      const rows=before==null?open.all():paged.all(before), items=decorate(rows.slice(0,50)), latest=newest.get()??null;
-      return {inboxId,items,unreadOnly:unread,nextBefore:rows.length>50?items.at(-1).id:null,unreadCount:count.get().n,totalCount:total.get().n,
-        retention:{readDays:Math.round(retention.readMs/DAY),maxItems:retention.maxItems},latestUnread:latest?decorate([latest])[0]:null};
-    },markRead(id){checkId(id);const changed=mark.run(now(),id).changes; if (changed) cancelRepeats.run(now(),id,id); return {changed};},
-    markAllRead(){const t=now(),changed=markAll.run(t).changes; if (changed) cancelRepeats.run(t,null,null); return {changed};},
-    // The phone's "acknowledged" button: one read, no session, then the repeats stop.
-    ack(token){if (typeof token!=='string' || !ACK_TOKEN.test(token)) return {changed:0}; const row=byToken.get(token); if (!row) return {changed:0}; const changed=row.read_at==null?mark.run(now(),row.notice_id).changes:0; cancelRepeats.run(now(),row.notice_id,row.notice_id); return {changed};},
+      const t=now(), cursor=before??null, q=pages[Number(unread)];
+      const byTime=typeof cursor==='string' || (cursor==null && !!hasSchedule.get(t));
+      const [stamp,id]=typeof cursor==='string'?cursor.split(':').map(Number):[null,null];
+      const rows=byTime?q.byTime.all(t,stamp,stamp,id):q.byId.all(t,cursor,cursor);
+      const items=decorate(rows.slice(0,50),t), latest=newest.get(t), last=items.at(-1);
+      const nextBefore=rows.length<=50?null:byTime?`${Math.max(last.createdAt,last.scheduledAt??last.createdAt)}:${last.id}`:last.id;
+      return {inboxId,items,unreadOnly:unread,nextBefore,...counts.get(t,t),
+        retention:{readDays:Math.round(retention.readMs/DAY),maxItems:retention.maxItems},latestUnread:latest?decorate([latest],t)[0]:null};
+    },nextBoundary(t){
+      return nextAt.get(t,t).at;
+    },markRead(id){checkId(id);const t=now(),changed=mark.run(t,id,t).changes; if (changed) cancelRepeats.run(t,id,id); return {changed};},
+    markAllRead(){const t=now(),changed=markAll.run(t,t).changes; if (changed) cancelRepeats.run(t,null,null); return {changed};},
+    // An early phone ack must not stop a scheduled alarm or spend its repeat budget.
+    ack(token){if (typeof token!=='string' || !ACK_TOKEN.test(token)) return {changed:0}; const row=byToken.get(token); return row?this.markRead(row.notice_id):{changed:0};},
     due(t){return db.prepare(`SELECT d.notice_id AS id, d.channel, d.status, d.attempts, d.scheduled_for, d.repeat_left, d.repeat_interval_ms, d.ack_token, d.receipt,
         n.title, n.body, n.url, n.level, n.read_at AS readAt FROM deliveries d JOIN notices n ON n.id=d.notice_id WHERE d.next_at IS NOT NULL AND d.next_at<=? ORDER BY d.next_at LIMIT 50`).all(t);},
+    deferDelivery(row){db.prepare('UPDATE deliveries SET next_at=? WHERE notice_id=? AND channel=?').run(row.scheduled_for,row.id,row.channel);},
     nextDelivery(){return db.prepare('SELECT min(next_at) AS m FROM deliveries').get().m;},
     deliveryDone(row,outcome,t) {
       const done=db.prepare(`UPDATE deliveries SET status=?, attempts=attempts+1, next_at=?, repeat_left=?, error=?, receipt=?, updated_at=? WHERE notice_id=? AND channel=?`);
@@ -218,7 +246,7 @@ export async function postNtfy(channel,row,{fetcher=globalThis.fetch,now=Date.no
   // scheduled first delivery still goes out because reading early is not answering.
   if (row.readAt!=null && row.status!=='pending') return {cancel:true};
   if (row.readAt!=null && row.attempts>0 && row.scheduled_for==null) return {cancel:true};
-  const scheduled=row.status==='pending' && row.scheduled_for!=null && row.scheduled_for>t+15000;
+  const scheduled=row.status==='pending' && row.scheduled_for!=null && row.scheduled_for>t;
   const payload={topic:channel.topic,message:row.body||row.title,priority:row.level==='alarm'?5:3,tags:[row.level==='alarm'?'alarm_clock':'bell']};
   if (row.body) payload.title=row.title;
   // Only an explicit --url is opened on tap; otherwise the notification opens the app (which also stops an alarm).
@@ -256,16 +284,29 @@ export async function startHost(profileDir,options={}) {
     revision=randomUUID();
     for(const wake of waiters) wake();
   }
+  // Inbox visibility is independent of the phone pump (which may be awaiting HTTP).
+  let boundary=null, boundaryTimer=null;
+  function armBoundary() {
+    clearTimeout(boundaryTimer);
+    const t=now(); boundary=store.nextBoundary(t);
+    if (boundary!=null) {
+      boundaryTimer=setTimeout(()=>{if (closed) return; if (now()>=boundary) committed(); armBoundary();},Math.min(boundary-t,2147480000));
+      boundaryTimer.unref();
+    }
+  }
   // Compare and subscribe in the same JS turn: a write cannot slip between them.
   async function list(query={}, signal) {
     checkOpen();
     if (!query || typeof query!=='object' || Array.isArray(query) ||
         Object.keys(query).some(k=>k!=='before' && k!=='since' && k!=='unread')) throw TypeError('Invalid notification query');
     const {before,since,unread}=query;
-    if(before!==undefined) checkId(before);
+    if (typeof before==='string') {
+      if (!/^-?\d{1,16}:[1-9]\d{0,15}$/.test(before) || !before.split(':').map(Number).every(Number.isSafeInteger)) throw TypeError('Invalid notification cursor');
+    } else if(before!==undefined) checkId(before);
     if(since!==undefined && (typeof since!=='string' || since.length>128 || before!==undefined)) throw TypeError('Invalid notification revision');
     if(unread!==undefined && typeof unread!=='boolean') throw TypeError('Invalid notification filter');
     signal?.throwIfAborted();
+    if (boundary!=null && now()>=boundary) {committed(); armBoundary();}
     if(since===revision) {
       if(waiters.size>=64) throw Error('Too many active notification readers');
       await new Promise(resolve=>{
@@ -280,7 +321,7 @@ export async function startHost(profileDir,options={}) {
   function mutate(fn) {
     checkOpen();
     const result=fn(); // FULL synchronous autocommit completed.
-    if(result.changed || result.status==='created') committed();
+    if(result.changed || result.status==='created') {committed(); armBoundary();}
     return result;
   }
   // Deliveries run off the receipt path: the pump drains due rows one at a time,
@@ -301,6 +342,9 @@ export async function startHost(profileDir,options={}) {
         let touched=false;
         for (const row of store.due(now())) {
           if (closed) break;
+          // ntfy rejects very short delays. Hold these locally instead of ringing early.
+          const t=now();
+          if (row.status==='pending' && row.scheduled_for>t && row.scheduled_for<=t+15000) {store.deferDelivery(row); continue;}
           const channel=channels.find(c=>c.name===row.channel);
           const outcome=channel ? await postNtfy(channel,row,{fetcher,now,policy,signal:life.signal}).catch(err=>({status:'pending',error:err.message})) : {status:'failed',error:'unconfigured'};
           if (closed) break;
@@ -358,7 +402,7 @@ export async function startHost(profileDir,options={}) {
     if (server.listening) await new Promise(resolve=>server.close(resolve));
     store.db.close(); throw err;
   }
-  tidy(); kick();
+  tidy(); armBoundary(); kick();
   const sweeper=setInterval(tidy,intervalMs); sweeper.unref();
   return {
     list,
@@ -371,7 +415,7 @@ export async function startHost(profileDir,options={}) {
     updateChannels(list) {channels.splice(0,channels.length,...list); kick();},
     close() {
       if (closed) return closing;
-      closed=true; life.abort(); clearInterval(sweeper); clearTimeout(timer);
+      closed=true; life.abort(); clearInterval(sweeper); clearTimeout(timer); clearTimeout(boundaryTimer);
       for(const wake of waiters) wake();
       for(const client of clients) client.destroy();
       closing=new Promise((resolve,reject)=>server.close(err=>err?reject(err):resolve()));

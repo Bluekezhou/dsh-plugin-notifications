@@ -2,8 +2,8 @@
 import { createConnection } from 'node:net';
 import { socketPath, makeRequest } from '../wire.mjs';
 
-const usage = 'Usage: dsh-notify send --title TEXT [--body TEXT] [--url HTTPS_URL] [--dedupe-key KEY] [--level info|notify|alarm] [--at ISO8601] [--repeat SECONDSxCOUNT] [--json]';
-const fields = new Map([['--title','title'], ['--body','body'], ['--url','url'], ['--dedupe-key','dedupeKey'], ['--level','level'], ['--at','at'], ['--repeat','repeat']]);
+const usage = 'Usage: dsh-notify send --title TEXT [--body TEXT] [--url HTTPS_URL] [--dedupe-key KEY] [--level info|notify|alarm] [--at ISO8601 [--preview-minutes 0..10080]] [--repeat SECONDSxCOUNT] [--json]';
+const fields = new Map([['--title','title'], ['--body','body'], ['--url','url'], ['--dedupe-key','dedupeKey'], ['--level','level'], ['--at','at'], ['--preview-minutes','previewMinutes'], ['--repeat','repeat']]);
 class InputError extends Error {}
 function parse(args) {
   if (args.shift() !== 'send') throw new InputError('Expected the send command.');
@@ -16,13 +16,14 @@ function parse(args) {
     if (!fields.has(flag)) throw new InputError('Unknown option.');
     const value = i === -1 ? args.shift() : arg.slice(i+1);
     if (value === undefined || (i === -1 && value.startsWith('--'))) throw new InputError('Option requires a value (use --flag=value for text beginning with --).');
-    values[fields.get(flag)] = value;
+    if (flag === '--preview-minutes' && !/^\d+$/.test(value)) throw new InputError('--preview-minutes requires an integer from 0 to 10080.');
+    values[fields.get(flag)] = flag === '--preview-minutes' ? Number(value) : value;
   }
-  // Timing and repeat options only mean something on the phone: infer the level.
+  // Keep scheduled sends at notify and repeating sends at alarm unless explicitly set.
   if (values.repeat && !values.level) values.level = 'alarm';
   else if (values.at && !values.level) values.level = 'notify';
   let request;
-  try { request = makeRequest(values); } catch { throw new InputError('Invalid notification fields; check title, lengths, HTTPS URL, level, at and repeat.'); }
+  try { request = makeRequest(values); } catch { throw new InputError('Invalid notification fields; check title, lengths, HTTPS URL, level, at, preview-minutes (requires --at, 0..10080) and repeat.'); }
   return { request, json: seen.has('--json') };
 }
 
@@ -57,7 +58,7 @@ function send(path, request) {
 try {
   const args = process.argv.slice(2);
   if (['--help','-h'].includes(args.at(-1)) && (args.length === 1 || (args.length === 2 && args[0] === 'send'))) {
-    console.log(usage);
+    console.log(usage + '\n  --preview-minutes N  Show this scheduled notice in the WebUI inbox N minutes before --at (default: 15; 0: only at due time).');
   } else {
     const { request, json } = parse(args);
     if (!process.env.DSH_PROFILE_DIR) throw new Error('DSH_PROFILE_DIR must identify the current DSH profile.');
