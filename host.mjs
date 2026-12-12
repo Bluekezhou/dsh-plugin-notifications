@@ -130,6 +130,9 @@ function openStore(file,{retention=RETENTION,now=Date.now,channels=[],policy=mak
     const mark=db.prepare(`UPDATE notices SET read_at=? WHERE id=? AND read_at IS NULL AND ${dueNow}`),markAll=db.prepare(`UPDATE notices SET read_at=? WHERE read_at IS NULL AND ${dueNow}`);
     const planDelivery=db.prepare(`INSERT INTO deliveries(notice_id,channel,status,attempts,next_at,scheduled_for,repeat_left,repeat_interval_ms,error,receipt,ack_token,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`);
     const cancelRepeats=db.prepare(`UPDATE deliveries SET next_at=NULL, repeat_left=0, updated_at=? WHERE status IN ('sent','scheduled') AND repeat_left>0 AND notice_id IN (SELECT id FROM notices WHERE read_at IS NOT NULL) AND (? IS NULL OR notice_id=?)`);
+    const due=db.prepare(`SELECT d.notice_id AS id, d.channel, d.status, d.attempts, d.scheduled_for, d.repeat_left, d.repeat_interval_ms, d.ack_token, d.receipt,
+        n.title, n.body, n.url, n.level, n.read_at AS readAt FROM deliveries d JOIN notices n ON n.id=d.notice_id WHERE d.next_at IS NOT NULL AND d.next_at<=? ORDER BY d.next_at LIMIT 1`);
+    const stillUnread=db.prepare('SELECT 1 FROM notices WHERE id=? AND read_at IS NULL');
     const byToken=db.prepare(`SELECT notice_id FROM deliveries WHERE channel='${CHANNEL}' AND ack_token=?`);
     const phoneQueries=new Map();
     const phoneOf = ids => {
@@ -204,11 +207,16 @@ function openStore(file,{retention=RETENTION,now=Date.now,channels=[],policy=mak
     markAllRead(){const t=now(),changed=markAll.run(t,t).changes; if (changed) cancelRepeats.run(t,null,null); return {changed};},
     // An early phone ack must not stop a scheduled alarm or spend its repeat budget.
     ack(token){if (typeof token!=='string' || !ACK_TOKEN.test(token)) return {changed:0}; const row=byToken.get(token); return row?this.markRead(row.notice_id):{changed:0};},
-    due(t){return db.prepare(`SELECT d.notice_id AS id, d.channel, d.status, d.attempts, d.scheduled_for, d.repeat_left, d.repeat_interval_ms, d.ack_token, d.receipt,
-        n.title, n.body, n.url, n.level, n.read_at AS readAt FROM deliveries d JOIN notices n ON n.id=d.notice_id WHERE d.next_at IS NOT NULL AND d.next_at<=? ORDER BY d.next_at LIMIT 50`).all(t);},
+    due(t){return due.get(t);},
     deferDelivery(row){db.prepare('UPDATE deliveries SET next_at=? WHERE notice_id=? AND channel=?').run(row.scheduled_for,row.id,row.channel);},
     nextDelivery(){return db.prepare('SELECT min(next_at) AS m FROM deliveries').get().m;},
     deliveryDone(row,outcome,t) {
+      // Acknowledgement during HTTP cannot recall the POST, but its completion
+      // must never re-arm a cancelled retry or repeat (including after restart).
+      if (!stillUnread.get(row.id)) {
+        if (outcome.status==='pending') outcome={status:'failed',error:'read',repeatLeft:0};
+        else outcome={...outcome,nextAt:null,repeatLeft:0};
+      }
       const done=db.prepare(`UPDATE deliveries SET status=?, attempts=attempts+1, next_at=?, repeat_left=?, error=?, receipt=?, updated_at=? WHERE notice_id=? AND channel=?`);
       // Cancelled repeats were delivered once and stay `sent`; a first delivery cancelled because the
       // owner read the notice first never rang, so it is reported rather than left waiting forever.
@@ -242,10 +250,8 @@ async function removeDeadSocket(path) {
 // touches the socket receipt.
 export async function postNtfy(channel,row,{fetcher=globalThis.fetch,now=Date.now,policy=makePolicy(),signal}={}) {
   const t=now();
-  // A read notice stops repeating and cancels retries of an immediate send; a
-  // scheduled first delivery still goes out because reading early is not answering.
-  if (row.readAt!=null && row.status!=='pending') return {cancel:true};
-  if (row.readAt!=null && row.attempts>0 && row.scheduled_for==null) return {cancel:true};
+  // markRead refuses early acknowledgements of future scheduled notices.
+  if (row.readAt!=null) return {cancel:true};
   const scheduled=row.status==='pending' && row.scheduled_for!=null && row.scheduled_for>t;
   const payload={topic:channel.topic,message:row.body||row.title,priority:row.level==='alarm'?5:3,tags:[row.level==='alarm'?'alarm_clock':'bell']};
   if (row.body) payload.title=row.title;
@@ -340,8 +346,10 @@ export async function startHost(profileDir,options={}) {
     void (async()=>{
       try {
         let touched=false;
-        for (const row of store.due(now())) {
-          if (closed) break;
+        // Never carry a snapshot of later rows across an awaited network request.
+        for (let i=0; i<50 && !closed; i++) {
+          const row=store.due(now());
+          if (!row) break;
           // ntfy rejects very short delays. Hold these locally instead of ringing early.
           const t=now();
           if (row.status==='pending' && row.scheduled_for>t && row.scheduled_for<=t+15000) {store.deferDelivery(row); continue;}

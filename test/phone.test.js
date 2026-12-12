@@ -263,3 +263,41 @@ test('short delays ring at due time rather than being handed to ntfy as an immed
   assert.equal(f.calls.length,0); assert.equal(deliveries(f.dir)[0].next_at,due);
   f.advance(5000); f.poke(); await settled(f.dir); assert.equal(f.calls.length,1); assert.equal(f.calls[0].body.delay,undefined);
 });
+
+test('slow HTTP cannot revive an acknowledged repeat or send stale queued rows', async t => {
+  const requests = [], slow = Promise.withResolvers();
+  const f = await fixture(t, { fetch: async (_, init) => {
+    requests.push(JSON.parse(init.body).message);
+    if (requests.length === 4) await slow.promise;
+    return Response.json({id:'received'});
+  } });
+  for (const title of ['slow','read','keep']) await send(f.dir, { title, level:'alarm', repeat:'30x3' });
+  await settled(f.dir,1,3);
+  f.advance(30000); f.poke();
+  await wait(() => requests.length === 4);
+  try {
+    assert.equal(f.host.ack(deliveries(f.dir)[0].ack_token).changed,1);
+    assert.equal(f.host.markRead(2).changed,1);
+  } finally { slow.resolve(); }
+  await wait(() => deliveries(f.dir)[2].attempts === 2);
+  assert.deepEqual(requests, ['slow','read','keep','slow','keep']);
+  assert.deepEqual(deliveries(f.dir).slice(0,2).map(r => [r.attempts,r.next_at,r.repeat_left]),[[2,null,0],[1,null,0]]);
+});
+
+test('read during a failed first attempt prevents retries and a queued immediate post', async t => {
+  const slow = Promise.withResolvers(), requests = [];
+  const f = await fixture(t, { fetch: async (_, init) => {
+    requests.push(JSON.parse(init.body).message);
+    if (requests.length === 1) { await slow.promise; throw Error('network'); }
+    return Response.json({id:'unexpected'});
+  } });
+  await send(f.dir, {title:'slow',level:'notify'});
+  await wait(() => requests.length === 1);
+  try {
+    await send(f.dir, {title:'queued',level:'notify'});
+    assert.equal(f.host.markAllRead().changed,2);
+  } finally { slow.resolve(); }
+  await settled(f.dir,1,2);
+  assert.deepEqual(requests,['slow']);
+  assert.deepEqual(deliveries(f.dir).map(r => [r.attempts,r.error,r.next_at]),[[1,'read',null],[0,'read',null]]);
+});
