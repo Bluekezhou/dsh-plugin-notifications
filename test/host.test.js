@@ -172,7 +172,7 @@ test('actual Typert Remote markers, fail-closed principal checks on all methods,
   await assert.rejects(service.savePhone({previewMinutes:15}),{code:'notifications/input-invalid'});
   const kept=await service.savePhone({readDays:14});
   assert.equal(kept.readDays,14); assert.equal(stored.readRetentionDays,14); assert.deepEqual(Object.keys(stored).sort(),['phoneEnabled','phoneQuietEnd','phoneQuietStart','readRetentionDays']);
-  assert.equal(routes.length,1); assert.equal(routes[0].kind,'prefix'); assert.equal(routes[0].path,'/notifications/ack'); assert.equal(typeof routes[0].handler,'function');
+  assert.equal(routes.length,1); assert.equal(routes[0].kind,'prefix'); assert.equal(routes[0].path,'/notifications/ack'); assert.equal(routes[0].auth,'anonymous'); assert.equal(typeof routes[0].handler,'function');
   const answer = async (method) => { let body; const req={url:`/notifications/ack/${method==='POST'?'':'not-a-'}token`,method,resume(){}}, res={status:0,headers:{},writeHead(s,h){this.status=s;Object.assign(this.headers,h);},end(b){body=b;}}; await routes[0].handler(req,res); return {status:res.status,headers:res.headers,body}; };
   for (const method of ['GET','POST']) { const r=await answer(method); assert.equal(r.status,200); assert.equal(r.headers['cache-control'],'no-store'); assert.match(r.body,/通知未更改/); }
   assert.equal((await answer('HEAD')).body, undefined);

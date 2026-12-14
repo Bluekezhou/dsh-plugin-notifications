@@ -4,7 +4,8 @@ import {Remote, RemoteError, TypertRemoteService} from '@deepseek-ai/dsh-typert-
 import {CHANNEL, DAY, DEFAULT_READ_DAYS, makePolicy, RETENTION, startHost} from './host.mjs';
 import {LEVELS, normalizeServer} from './wire.mjs';
 
-export const inject = ['typertGateway', 'profileContext'];
+// The inbox fixes its callback origin at startup. Wait for WebServer before opening it.
+export const inject = ['typertGateway', 'profileContext', 'webServer'];
 const HHMM = /^(?:(?:[01]\d|2[0-3]):[0-5]\d)?$/;
 // The ntfy topic is the only secret that matters (it is the password); it lives in
 // the credentials record below, never in the row's config or a Remote answer.
@@ -109,7 +110,7 @@ export async function apply(ctx, config = {}) {
   // A handler, not a resource: ntfy's http action POSTs unless the action says GET, and both must work.
   const webServer = ctx.get('webServer');
   if (webServer?.register) {
-    ctx.effect(() => webServer.register({kind:'prefix', path:'/notifications/ack', handler: async (req, res) => {
+    ctx.effect(() => webServer.register({kind:'prefix', path:'/notifications/ack', auth:'anonymous', handler: async (req, res) => {
       req.resume(); // drain whatever a POST body carries before answering
       let changed = {changed:0};
       try { changed = host.ack(new URL(req.url, 'http://dsh').pathname.split('/').pop() || ''); } catch { res.writeHead(503, {'content-type':'text/plain; charset=utf-8','cache-control':'no-store'}); return res.end('通知服务暂不可用。'); }
